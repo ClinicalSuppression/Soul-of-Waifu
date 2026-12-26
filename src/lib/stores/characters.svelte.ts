@@ -174,6 +174,8 @@ class CharactersStore {
       custom_api_key: shard?.custom_api_key,
       custom_model: shard?.custom_model,
       custom_voice: shard?.custom_voice,
+      custom_dual_voice_enabled: shard?.custom_dual_voice_enabled,
+      custom_narrator_voice: shard?.custom_narrator_voice,
       custom_response_format: (shard as any)?.custom_response_format,
       custom_speed: (shard as any)?.custom_speed,
       custom_instructions: (shard as any)?.custom_instructions,

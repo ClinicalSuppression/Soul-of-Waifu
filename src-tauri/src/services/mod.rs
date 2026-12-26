@@ -13,6 +13,7 @@ pub mod stt_engine;
 pub mod stt_download;
 pub mod tts_engine;
 pub mod tts_cloud;
+pub(crate) mod tts_dialogue;
 pub mod tts_cancel;
 pub mod edge_sec;
 pub mod tts_download;

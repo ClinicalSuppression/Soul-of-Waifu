@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { dualVoiceValidation, dualVoiceCacheChanged } from '../../utils/tts-dual-voice';
   import { onDestroy } from 'svelte';
   import { dialogStore } from '../../stores/dialog.svelte';
   import { chatStore } from '../../stores/chat.svelte';
@@ -167,6 +168,8 @@
   let customApiKey = $state('');
   let customModel = $state('tts-1');
   let customVoice = $state('alloy');
+  let customDualVoice = $state(false);
+  let customNarratorVoice = $state('');
   let customFormat = $state('wav');
   let customSpeed = $state(1.0);
   let customInstructions = $state('');
@@ -295,6 +298,8 @@
       customApiKey = charData.custom_api_key || '';
       customModel = charData.custom_model || 'tts-1';
       customVoice = charData.custom_voice || 'alloy';
+      customDualVoice = charData.custom_dual_voice_enabled === true;
+      customNarratorVoice = charData.custom_narrator_voice || '';
       customFormat = charData.custom_response_format || 'wav';
       customSpeed = Number(charData.custom_speed ?? 1.0);
       if (!Number.isFinite(customSpeed)) customSpeed = 1.0;
@@ -561,16 +566,19 @@
       return;
     }
     const sampleChar = collectFields();
+    if (!validateDualVoiceDraft(sampleChar)) return;
     const isRu = (activeEngine === 'Piper' && ['irina', 'denis', 'dmitri', 'ruslan'].includes(piperVoice.toLowerCase())) ||
       (activeEngine === 'Edge-TTS' && edgeLanguage === 'Russian') ||
       (activeEngine === 'Supertonic' && superLang === 'ru') ||
       (activeEngine === 'AllTalk-Server' && alltalkLang === 'ru');
-    const sampleText = activeEngine === 'Pocket TTS' ? 'Hello! It is good to hear your voice today.' : t.previewSample;
+    const sampleText = activeEngine === 'Custom' && customDualVoice
+      ? t.engines.custom.dualVoicePreview
+      : activeEngine === 'Pocket TTS' ? 'Hello! It is good to hear your voice today.' : t.previewSample;
     isPreviewing = true;
     try {
       await ttsStore.speakMessage(charData?.name || 'preview', `preview_${Date.now()}`, sampleText, {
         volume: sampleChar.tts_volume,
-        speak: buildSpeakParams(sampleChar),
+        speak: buildSpeakParams(sampleChar, { allowDualVoice: true }),
         persist: false,
       });
     } catch (e) {
@@ -598,6 +606,8 @@
       custom_api_key: customApiKey,
       custom_model: customModel,
       custom_voice: customVoice,
+      custom_dual_voice_enabled: customDualVoice,
+      custom_narrator_voice: customNarratorVoice.trim(),
       custom_response_format: customFormat,
       custom_speed: Number(customSpeed) || 1.0,
       custom_instructions: customInstructions,
@@ -619,9 +629,10 @@
       'rvc_enabled', 'rvc_strict', 'rvc_file', 'rvc_f0up_key', 'rvc_index_rate', 'rvc_protect',
       'current_text_to_speech', 'voice_type', 'fish_model', 'fish_speed', 'supertonic_lang', 'supertonic_sid', 'supertonic_speed',
       'custom_base_url', 'custom_api_key', 'custom_model', 'custom_voice', 'custom_response_format',
-      'custom_speed', 'custom_instructions', 'alltalk_server_url', 'alltalk_voice', 'alltalk_lang',
+      'custom_speed', 'custom_instructions',
+      'alltalk_server_url', 'alltalk_voice', 'alltalk_lang',
     ];
-    const voiceChanged = voiceKeys.some(
+    const voiceChanged = dualVoiceCacheChanged(charData, fields) || voiceKeys.some(
       (key) => String((charData as any)?.[key] ?? '') !== String((fields as any)?.[key] ?? ''),
     );
     chatStore.updateCharacter(charData.id, fields);
@@ -636,9 +647,17 @@
     } catch {}
     void persistVoiceFields(charData.name, charData.id, fields, voiceChanged);
   }
+  function validateDualVoiceDraft(fields: ReturnType<typeof collectFields>): boolean {
+    if (activeEngine !== 'Custom') return true;
+    const issue = dualVoiceValidation(fields);
+    if (!issue) return true;
+    sow_toast(issue === 'rvc' ? t.engines.custom.dualVoiceRvc : t.engines.custom.dualVoiceInvalid, t.toasts.ttsSettingsTitle, 'warning');
+    return false;
+  }
   function saveSettings() {
     if (!charData?.id || showModels) return;
     const fields = collectFields();
+    if (!validateDualVoiceDraft(fields)) return;
     writeMirrors(fields);
     sow_toast(
       t.toasts.voiceSaved.replace('{name}', charData.name),
@@ -651,7 +670,9 @@
     clearClip();
     if (charData?.id && !showModels) {
       try {
-        writeMirrors(collectFields());
+        const fields = collectFields();
+        if (!validateDualVoiceDraft(fields)) return;
+        writeMirrors(fields);
       } catch (err) {
         console.warn('[VoiceModal] silent persist on close failed:', err);
       }
@@ -1046,6 +1067,20 @@
                     class="w-full h-10 px-3 rounded-xl bg-black/40 border border-white/15 text-white outline-none focus:border-[var(--accent)]"
                   />
                 </div>
+              </div>
+              <div class="rounded-xl border border-white/10 p-3 space-y-2">
+                <label for="custom-dual-voice" class="flex items-center gap-2 text-sm text-white/80">
+                  <input id="custom-dual-voice" type="checkbox" bind:checked={customDualVoice} class="accent-[var(--accent)]" />
+                  {t.engines.custom.dualVoiceLabel}
+                </label>
+                {#if customDualVoice}
+                  <label for="custom-narrator-voice" class="block font-bold text-white/60 uppercase tracking-wider text-[10px]">
+                    {t.engines.custom.narratorVoiceLabel}
+                  </label>
+                  <input id="custom-narrator-voice" type="text" bind:value={customNarratorVoice} maxlength="256"
+                    class="w-full h-10 px-3 rounded-xl bg-black/40 border border-white/15 text-white outline-none focus:border-[var(--accent)]" />
+                  <p class="text-white/60 text-[11px] leading-relaxed">{t.engines.custom.dualVoiceHint}</p>
+                {/if}
               </div>
               <div>
                 <label for="custom-key" class="block font-bold text-white/60 uppercase tracking-wider mb-1.5 text-[10px]">

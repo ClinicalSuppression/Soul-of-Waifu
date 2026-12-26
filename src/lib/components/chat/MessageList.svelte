@@ -175,7 +175,7 @@
         customRegex: (settingsStore as any)?.system?.ttsCustomRegex || '',
         langHint: i18n.t.chatview.locale,
         volume: shard?.tts_volume ?? (chatStore.activeCharacter as any)?.tts_volume ?? 100,
-        speak: buildSpeakParams(voiceOf),
+        speak: buildSpeakParams(voiceOf, { allowDualVoice: true }),
       },
     };
   }

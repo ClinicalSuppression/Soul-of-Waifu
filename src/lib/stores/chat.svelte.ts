@@ -167,6 +167,8 @@ export interface CharacterItem {
   custom_api_key?: string;
   custom_model?: string;
   custom_voice?: string;
+  custom_dual_voice_enabled?: boolean;
+  custom_narrator_voice?: string;
   custom_response_format?: string;
   custom_speed?: number;
   custom_instructions?: string;
@@ -3386,7 +3388,7 @@ class ChatStore {
         customRegex: sys?.ttsCustomRegex || '',
         langHint: translatorOn ? (targetLang === 'English' ? 'en-US' : 'ru-RU') : 'ru-RU',
         volume: shard?.tts_volume ?? (this.activeCharacter as any)?.tts_volume ?? 100,
-        speak: buildSpeakParams(voiceOf),
+        speak: buildSpeakParams(voiceOf, { allowDualVoice: true }),
       }).then(async (entry) => {
         if (entry) {
           charMessage.tts_audio = [entry];
@@ -3426,7 +3428,7 @@ class ChatStore {
       customRegex: sys?.ttsCustomRegex || '',
       langHint: translatorOn ? (targetLang === 'English' ? 'en-US' : 'ru-RU') : 'ru-RU',
       volume: shard?.tts_volume ?? (this.activeCharacter as any)?.tts_volume ?? 100,
-      speak: buildSpeakParams(voiceOf),
+      speak: buildSpeakParams(voiceOf, { allowDualVoice: true }),
     };
   }
 

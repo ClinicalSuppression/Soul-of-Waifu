@@ -286,6 +286,8 @@ export interface CharacterShard {
   custom_api_key?: string;
   custom_model?: string;
   custom_voice?: string;
+  custom_dual_voice_enabled?: boolean;
+  custom_narrator_voice?: string;
   custom_response_format?: string;
   custom_speed?: number;
   custom_instructions?: string;

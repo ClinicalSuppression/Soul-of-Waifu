@@ -9,6 +9,7 @@ import { stripReasoningForPrompt } from '../utils/reasoning-tags';
 import { splitTtsChunks, livePhrases } from '../utils/tts-chunks';
 import { analyzeEnvelope } from '../sowlive/voice';
 import type { SpeakParams } from '../utils/tts-model-registry';
+import { dualVoiceForMode } from '../utils/tts-dual-voice';
 export type TtsVoicingMode =
   | 'Voice Everything'
   | 'Voice Only Quotes'
@@ -729,7 +730,7 @@ class TtsStore {
         const res = await ttsSpeak(filtered, charName, messageId, {
           engine,
           voice: opts.speak?.voice || opts.voiceType || '',
-          extra: (opts.speak?.extra || {}) as Record<string, unknown>,
+          extra: dualVoiceForMode((opts.speak?.extra || {}) as Record<string, unknown>, opts.mode || 'Voice Everything'),
         });
         if (myEpoch !== this.speakEpoch) {
           if (this.synthesizingMessageId === messageId) this.synthesizingMessageId = null;
@@ -789,6 +790,8 @@ class TtsStore {
     const engine = opts.speak?.engine || 'Nothing';
     if (engine === 'Nothing') return false;
     const mode = (opts.mode as TtsVoicingMode) || 'Voice Everything';
+    // A full message is necessary to distinguish roles across chunk boundaries.
+    if (engine === 'Custom' && mode === 'Voice Everything' && opts.speak?.extra?.dual_voice_enabled === true) return false;
     if (TTS_STREAM_QUOTE_MODES.has(String(mode)) || mode === 'Voice Outside Quotes' || mode.startsWith('Custom Regex')) return false;
     this.cancelLiveStream();
     this.stopAudio();

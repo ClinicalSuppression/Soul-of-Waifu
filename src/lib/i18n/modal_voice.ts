@@ -115,6 +115,12 @@ export interface ModalVoiceTranslations {
       modelPlaceholder: string;
       voiceLabel: string;
       voicePlaceholder: string;
+      dualVoiceLabel: string;
+      narratorVoiceLabel: string;
+      dualVoiceHint: string;
+      dualVoiceInvalid: string;
+      dualVoiceRvc: string;
+      dualVoicePreview: string;
       formatLabel: string;
       speedLabel: string;
       instructionsLabel: string;
@@ -278,6 +284,12 @@ export const ruModalVoice: ModalVoiceTranslations = {
       modelPlaceholder: 'tts-1',
       voiceLabel: 'ГОЛОС',
       voicePlaceholder: 'alloy',
+      dualVoiceLabel: 'Отдельный голос рассказчика',
+      narratorVoiceLabel: 'ИД голоса рассказчика',
+      dualVoiceHint: 'В текстовом чате в режиме «Озвучивать всё» реплики в кавычках читаются голосом персонажа, остальное — голосом рассказчика. Озвучка начинается после полного ответа.',
+      dualVoiceInvalid: 'Укажите два разных непустых идентификатора голоса.',
+      dualVoiceRvc: 'Два голоса несовместимы с RVC. Отключите RVC или отдельный голос рассказчика.',
+      dualVoicePreview: 'Она открывает окно. «Какое прекрасное утро!» — говорит она. В саду поют птицы. «Давай прогуляемся».',
       formatLabel: 'ФОРМАТ ОТВЕТА',
       speedLabel: 'СКОРОСТЬ',
       instructionsLabel: 'ИНСТРУКЦИИ СТИЛЯ (ОПЦИОНАЛЬНО)',
@@ -442,6 +454,12 @@ export const enModalVoice: ModalVoiceTranslations = {
       modelPlaceholder: 'tts-1',
       voiceLabel: 'VOICE',
       voicePlaceholder: 'alloy',
+      dualVoiceLabel: 'Separate narrator voice',
+      narratorVoiceLabel: 'Narrator voice ID',
+      dualVoiceHint: 'In text chat with Voice Everything, quoted dialogue uses the character voice; other text uses the narrator. Speech starts after the full reply.',
+      dualVoiceInvalid: 'Enter two distinct, non-empty voice IDs.',
+      dualVoiceRvc: 'Separate narrator voice is not compatible with RVC. Disable RVC or separate narration.',
+      dualVoicePreview: 'She opens the window. "It is a lovely morning," she says. Birds sing in the garden. "Let us take a walk."',
       formatLabel: 'RESPONSE FORMAT',
       speedLabel: 'SPEED',
       instructionsLabel: 'STYLE INSTRUCTIONS (OPTIONAL)',

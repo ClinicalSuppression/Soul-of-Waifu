@@ -1,3 +1,4 @@
+import { customDualVoiceExtra } from './tts-dual-voice';
 export type TtsEngineId =
   | 'Nothing'
   | 'Edge-TTS'
@@ -92,7 +93,7 @@ function chunkExtra(char: any): Record<string, unknown> {
     max_chunks: 60,
   };
 }
-export function buildSpeakParams(char: any): SpeakParams {
+export function buildSpeakParams(char: any, options: { allowDualVoice?: boolean } = {}): SpeakParams {
   const engine = normalizeTtsEngine(char?.current_text_to_speech);
   const voiceType = String(char?.voice_type || '').trim();
   switch (engine) {
@@ -131,6 +132,7 @@ export function buildSpeakParams(char: any): SpeakParams {
             ? { instructions: String((char as any).custom_instructions) }
             : {}),
           ...chunkExtra(char),
+          ...customDualVoiceExtra(char, options.allowDualVoice === true),
         },
       };
     }
