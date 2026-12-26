@@ -446,7 +446,8 @@ pub async fn synth_custom(
         return Err("CUSTOM_URL: Base URL must start with http(s)://.".to_string());
     }
     let model = if model.trim().is_empty() { "tts-1" } else { model.trim() };
-    let voice = if voice.trim().is_empty() { "alloy" } else { voice.trim() };
+    let dual = extra.get("dual_voice_enabled").and_then(|v| v.as_bool()) == Some(true);
+    let voice = if !dual && voice.trim().is_empty() { "alloy" } else { voice.trim() };
     let endpoint = if base.ends_with("/audio/speech") || base.ends_with("/speech") {
         base.to_string()
     } else if base == "https://api.openai.com" || base == "http://api.openai.com" {
@@ -642,6 +643,9 @@ mod dual_voice_tests {
         let err=synth_custom(text,&url,"local-test","neutts-mini-1","kitty",&extra,&opts,crate::services::tts_cancel::begin()).await.unwrap_err();
         assert!(err.contains("CUSTOM_HTTP_500"));
         assert_eq!(thread.join().unwrap().len(),2);
+        // A malformed imported profile must not send the implicit alloy voice.
+        let missing=synth_custom(text,"http://127.0.0.1:1/v1","local-test","neutts-mini-1","",&extra,&opts,crate::services::tts_cancel::begin()).await.unwrap_err();
+        assert!(missing.contains("CUSTOM_NARRATOR_VOICE"), "{missing}");
         // Token zero is always cancelled, without changing the global token state.
         let cancelled=synth_custom(text,"http://127.0.0.1:1/v1","local-test","neutts-mini-1","kitty",&extra,&opts,0).await.unwrap_err();
         assert_eq!(cancelled,"TTS_CANCELLED");

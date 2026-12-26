@@ -92,7 +92,8 @@ pub(crate) fn split_voice_spans(text: &str) -> Vec<VoiceSpan> {
             continue;
         };
         let Some(end) = ((i + 1)..chars.len()).find(|&j| closes(&chars, j, close)) else {
-            break;
+            i += 1;
+            continue;
         };
         push_span(&mut spans, VoiceRole::Narration, &chars[narration_start..i]);
         push_span(&mut spans, VoiceRole::Dialogue, &chars[i + 1..end]);
@@ -159,6 +160,13 @@ mod tests {
         assert_eq!(spans("A new message."), expected(&[(Narration,"A new message.")]));
         assert_eq!(spans("Beginning. \"Hi!\" Then “unclosed"),
             expected(&[(Narration,"Beginning."),(Dialogue,"Hi!"),(Narration,"Then “unclosed")]));
+    }
+
+    #[test]
+    fn unmatched_opener_does_not_hide_later_independent_dialogue() {
+        use VoiceRole::*;
+        assert_eq!(spans("'Tis late. \"Good night.\""),
+            expected(&[(Narration,"'Tis late."),(Dialogue,"Good night.")]));
     }
 
     #[test]
@@ -254,6 +262,7 @@ mod planner_tests {
     fn all_parts_are_planned_and_bounded_before_any_synthesis() {
         let input = "She looks up. \"Hello.\" She waves.";
         assert!(plan_voice_parts(input, "kitty", "amelia", 2, |s| Ok(vec![s.to_string()])).is_err());
+        assert!(plan_voice_parts(input, "", "amelia", 10, |s| Ok(vec![s.to_string()])).is_err());
         assert!(plan_voice_parts(input, "kitty", "", 10, |s| Ok(vec![s.to_string()])).is_err());
         assert!(plan_voice_parts(input, "kitty", "kitty", 10, |s| Ok(vec![s.to_string()])).is_err());
         assert!(plan_voice_parts(input, "kitty", "amelia", 10, |_| Err("chunker failed".into())).is_err());

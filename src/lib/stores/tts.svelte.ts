@@ -9,7 +9,7 @@ import { stripReasoningForPrompt } from '../utils/reasoning-tags';
 import { splitTtsChunks, livePhrases } from '../utils/tts-chunks';
 import { analyzeEnvelope } from '../sowlive/voice';
 import type { SpeakParams } from '../utils/tts-model-registry';
-import { dualVoiceForMode } from '../utils/tts-dual-voice';
+import { dualVoiceForMode, isDualVoice, sanitizeVoiceMarkup, voiceForSpeechRequest, permitsBrowserFallback } from '../utils/tts-dual-voice';
 export type TtsVoicingMode =
   | 'Voice Everything'
   | 'Voice Only Quotes'
@@ -684,7 +684,13 @@ class TtsStore {
     rawText: string,
     opts: SpeakOpts = {},
   ): Promise<string | null> {
-    let filtered = filterVoicingText(rawText, (opts.mode as TtsVoicingMode) || 'Voice Everything', opts.customRegex);
+    const mode = (opts.mode as TtsVoicingMode) || 'Voice Everything';
+    const engine = opts.speak?.engine || 'Nothing';
+    const requestExtra = dualVoiceForMode((opts.speak?.extra || {}) as Record<string, unknown>, mode);
+    const dual = isDualVoice(engine, requestExtra, mode);
+    // Sanitize before collapsing punctuation or parsing quotation roles: links and
+    // tool payloads must never reach the provider in the mixed-voice path.
+    let filtered = filterVoicingText(dual ? sanitizeVoiceMarkup(rawText) : rawText, mode, opts.customRegex);
     if (!filtered) return null;
     const extraChunks = (opts.speak?.extra ?? {}) as Record<string, unknown>;
     const extraNum = (key: string, fallback: number, min: number, max: number): number => {
@@ -721,7 +727,6 @@ class TtsStore {
     const volume = clampVolume(opts.volume);
     const myEpoch = ++this.speakEpoch;
 
-    const engine = opts.speak?.engine || 'Nothing';
     if (isTauri() && engine !== 'Nothing') {
       const voiceName = opts.speak?.voice || opts.voiceType || '(default)';
       appLogger.info('tts', `Speak started (engine ${engine}, voice ${voiceName}, ${filtered.length} chars).`);
@@ -729,8 +734,8 @@ class TtsStore {
       try {
         const res = await ttsSpeak(filtered, charName, messageId, {
           engine,
-          voice: opts.speak?.voice || opts.voiceType || '',
-          extra: dualVoiceForMode((opts.speak?.extra || {}) as Record<string, unknown>, opts.mode || 'Voice Everything'),
+          voice: voiceForSpeechRequest(engine, opts.speak?.voice, opts.voiceType, dual),
+          extra: requestExtra,
         });
         if (myEpoch !== this.speakEpoch) {
           if (this.synthesizingMessageId === messageId) this.synthesizingMessageId = null;
@@ -752,18 +757,19 @@ class TtsStore {
           return played ? wav : null;
         }
         const failMsg = res?.message || 'empty response';
-        console.warn('[TtsStore] backend synthesis failed, browser fallback:', failMsg);
+        console.warn('[TtsStore] backend synthesis failed:', failMsg);
         if (myEpoch === this.speakEpoch) this.toastBackendError(failMsg);
       } catch (err) {
         const failMsg = err instanceof Error ? err.message : String(err);
-        console.warn('[TtsStore] backend synthesis error, browser fallback:', err);
+        console.warn('[TtsStore] backend synthesis error:', err);
         if (myEpoch === this.speakEpoch) this.toastBackendError(failMsg);
       }
+      if (dual && myEpoch !== this.speakEpoch) return null;
       this.synthesizingMessageId = null;
-      if (opts.speak?.extra?.rvc_strict || ['Piper','Supertonic','Kokoro','Pocket TTS','Fish Audio'].includes(engine)) return null;
+      if (!permitsBrowserFallback(engine, requestExtra, dual)) return null;
       return this.speakBrowser(messageId, filtered, opts) ? `spoken:${Date.now()}` : null;
     }
-    if (!isTauri()) {
+    if (!isTauri() && !dual) {
       return this.speakBrowser(messageId, filtered, opts) ? `spoken:${Date.now()}` : null;
     }
     return null;
@@ -791,7 +797,7 @@ class TtsStore {
     if (engine === 'Nothing') return false;
     const mode = (opts.mode as TtsVoicingMode) || 'Voice Everything';
     // A full message is necessary to distinguish roles across chunk boundaries.
-    if (engine === 'Custom' && mode === 'Voice Everything' && opts.speak?.extra?.dual_voice_enabled === true) return false;
+    if (isDualVoice(engine, opts.speak?.extra || {}, mode)) return false;
     if (TTS_STREAM_QUOTE_MODES.has(String(mode)) || mode === 'Voice Outside Quotes' || mode.startsWith('Custom Regex')) return false;
     this.cancelLiveStream();
     this.stopAudio();
@@ -845,9 +851,7 @@ class TtsStore {
     if (this.liveOpts?.mode === 'Ignore Asterisks') {
       raw = raw.replace(/\*\*(.+?)\*\*/g, '$1').replace(/\*[^*\n]*(?:\*|$)/g,' ');
     }
-    raw = raw.replace(/\x60\x60\x60[\s\S]*?(?:\x60\x60\x60|$)/g, ' ')
-      .replace(/<(tool_call|function_call|tool_result|scenario_proposal)\b[^>]*>[\s\S]*?(?:<\/\1>|$)/gi,' ')
-      .replace(/\[([^\]]+)\]\([^)]*(?:\)|$)/g,'$1');
+    raw = sanitizeVoiceMarkup(raw);
     if (!raw.trim()) return;
     const committed = this.liveRaw.length - this.livePending.length;
     const common = liveCommonPrefix(this.liveRaw, raw);
@@ -966,9 +970,9 @@ class TtsStore {
       const start = performance.now();
       const res = await ttsSpeakChunk(segment, charName, messageId, index, {
         engine,
-        voice: opts.speak?.voice || opts.voiceType || '',
+        voice: voiceForSpeechRequest(engine, opts.speak?.voice, opts.voiceType, false),
         extra: {
-          ...opts.speak?.extra,
+          ...dualVoiceForMode(opts.speak?.extra || {}, 'live'),
           ...(this.pcmId ? { pcm_session:this.pcmId, ephemeral:opts.persist === false } : {}),
         },
       });

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { dualVoiceValidation, dualVoiceCacheChanged } from '../../utils/tts-dual-voice';
+  import { customDialogueVoice, dualVoiceValidation, dualVoiceCacheChanged } from '../../utils/tts-dual-voice';
   import { onDestroy } from 'svelte';
   import { dialogStore } from '../../stores/dialog.svelte';
   import { chatStore } from '../../stores/chat.svelte';
@@ -297,8 +297,8 @@
       customBaseUrl = charData.custom_base_url || '';
       customApiKey = charData.custom_api_key || '';
       customModel = charData.custom_model || 'tts-1';
-      customVoice = charData.custom_voice || 'alloy';
       customDualVoice = charData.custom_dual_voice_enabled === true;
+      customVoice = customDialogueVoice(charData, customDualVoice);
       customNarratorVoice = charData.custom_narrator_voice || '';
       customFormat = charData.custom_response_format || 'wav';
       customSpeed = Number(charData.custom_speed ?? 1.0);

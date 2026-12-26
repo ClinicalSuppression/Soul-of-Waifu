@@ -33,3 +33,31 @@ test('legacy absent defaults and disabled narrator edits do not invalidate exist
  assert.equal(dualVoiceCacheChanged(cfg,{...cfg,custom_narrator_voice:'other'}),true);
  assert.equal(dualVoiceCacheChanged(cfg,{...cfg,custom_dual_voice_enabled:false}),true);
 });
+
+test('mixed message payload omits fenced code, tool payloads and link destinations',async()=>{
+ const { sanitizeVoiceMarkup }=await import('../src/lib/utils/tts-dual-voice.ts');
+ const raw='She waves. ' + String.fromCharCode(96).repeat(3) + ' "CODE_SENTINEL" ' + String.fromCharCode(96).repeat(3) + ' <tool_call>"TOOL_SENTINEL"</tool_call> [the sign](https://example.test/URL_SENTINEL) "Hello!"';
+ const clean=sanitizeVoiceMarkup(raw);
+ assert.equal(clean.replace(/\s+/g,' ').trim(),'She waves. the sign "Hello!"');
+ assert.equal(sanitizeVoiceMarkup('Hello. <tool_result>HIDDEN'), 'Hello.  ');
+});
+test('effective mixed routing never falls back to another voice, live requests stay single',async()=>{
+ const { isDualVoice, voiceForSpeechRequest, permitsBrowserFallback }=await import('../src/lib/utils/tts-dual-voice.ts');
+ const extra=customDualVoiceExtra(cfg,true);
+ assert.equal(isDualVoice('Custom',extra,'Voice Everything'),true);
+ assert.equal(isDualVoice('Custom',extra,'Ignore Asterisks'),false);
+ assert.equal(isDualVoice('Piper',extra,'Voice Everything'),false);
+ assert.equal(voiceForSpeechRequest('Custom','', 'legacy-id',true),'');
+ assert.equal(voiceForSpeechRequest('Custom','', 'legacy-id',false),'legacy-id');
+ assert.equal(voiceForSpeechRequest('Custom','kitty','',false),'kitty');
+ assert.equal(permitsBrowserFallback('Custom',extra,true),false);
+ assert.equal(permitsBrowserFallback('Custom',{},false),true);
+ assert.equal(permitsBrowserFallback('Piper',{},false),false);
+ assert.equal(permitsBrowserFallback('Custom',{rvc_strict:true},false),false);
+});
+test('empty explicit dialogue ID is not silently defaulted',async()=>{
+ const { customDialogueVoice }=await import('../src/lib/utils/tts-dual-voice.ts');
+ assert.equal(customDialogueVoice({...cfg,custom_voice:''},true),'');
+ assert.equal(customDialogueVoice({...cfg,custom_voice:''},false),'alloy');
+ assert.equal(customDialogueVoice({...cfg,custom_dual_voice_enabled:false,custom_voice:''},true),'alloy');
+});

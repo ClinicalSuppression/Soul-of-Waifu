@@ -460,7 +460,8 @@ async fn synthesize(
             let base_url = opt_str(extra, "base_url");
             let api_key = opt_str(extra, "api_key");
             let model = opt_str(extra, "model");
-            let cv = if voice.trim().is_empty() { opt_str(extra, "voice") } else { voice.trim().to_string() };
+            let dual = extra.get("dual_voice_enabled").and_then(|v| v.as_bool()) == Some(true);
+            let cv = if !dual && voice.trim().is_empty() { opt_str(extra, "voice") } else { voice.trim().to_string() };
             crate::services::tts_cloud::synth_custom(text, &base_url, &api_key, &model, &cv, extra, chunk_ref, cancel_token).await?
         }
         "AllTalk-Server" => {

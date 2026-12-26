@@ -38,3 +38,30 @@ export function dualVoiceCacheChanged(before: CustomDualVoiceConfig, after: Cust
   const voice = (config: CustomDualVoiceConfig) => typeof config.custom_narrator_voice === 'string' ? config.custom_narrator_voice.trim() : '';
   return voice(before) !== voice(after);
 }
+
+
+/** Use the same exclusions for streamed and complete-message speech. */
+export function sanitizeVoiceMarkup(text: string): string {
+  return text.replace(/\x60\x60\x60[\s\S]*?(?:\x60\x60\x60|$)/g, ' ')
+    .replace(/<(tool_call|function_call|tool_result|scenario_proposal)\b[^>]*>[\s\S]*?(?:<\/\1>|$)/gi, ' ')
+    .replace(/\[([^\]]+)\]\([^)]*(?:\)|$)/g, '$1');
+}
+
+export function isDualVoice(engine: string, extra: Record<string, unknown>, mode: string): boolean {
+  return engine === 'Custom' && mode === 'Voice Everything' && extra.dual_voice_enabled === true;
+}
+
+/** An opted-in profile must specify its actual dialogue voice, including when invalid. */
+export function customDialogueVoice(config: CustomDualVoiceConfig, allow: boolean): string {
+  const voice = typeof config.custom_voice === 'string' ? config.custom_voice.trim() : '';
+  return allow && config.custom_dual_voice_enabled === true ? voice : voice || 'alloy';
+}
+
+export function voiceForSpeechRequest(engine: string, voice: string | undefined, voiceType: string | undefined, dual: boolean): string {
+  if (engine === 'Custom' && dual) return voice ?? '';
+  return voice || voiceType || '';
+}
+
+export function permitsBrowserFallback(engine: string, extra: Record<string, unknown>, dual: boolean): boolean {
+  return !dual && !extra.rvc_strict && !['Piper','Supertonic','Kokoro','Pocket TTS','Fish Audio'].includes(engine);
+}
