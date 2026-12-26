@@ -671,8 +671,7 @@
     if (charData?.id && !showModels) {
       try {
         const fields = collectFields();
-        if (!validateDualVoiceDraft(fields)) return;
-        writeMirrors(fields);
+        if (validateDualVoiceDraft(fields)) writeMirrors(fields);
       } catch (err) {
         console.warn('[VoiceModal] silent persist on close failed:', err);
       }

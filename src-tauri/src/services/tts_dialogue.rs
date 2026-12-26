@@ -14,44 +14,74 @@ fn is_word(ch: char) -> bool {
     ch.is_alphanumeric() || ch == '_'
 }
 
-fn escaped(chars: &[char], at: usize) -> bool {
-    let mut count = 0;
-    let mut i = at;
-    while i > 0 && chars[i - 1] == '\\' {
-        count += 1;
-        i -= 1;
+fn closing_quote(chars: &[char], at: usize, escaped: bool) -> Option<char> {
+    let ch = chars[at];
+    let close = match ch {
+        '"' => '"',
+        '\'' => '\'',
+        '\u{201c}' => '\u{201d}',
+        '\u{2018}' => '\u{2019}',
+        '\u{ab}' => '\u{bb}',
+        _ => return None,
+    };
+    if escaped {
+        return None;
     }
-    count % 2 == 1
+    // Word boundaries distinguish apostrophes (including contractions and
+    // possessives), but double quotes can directly border non-Latin words.
+    // A double quote following a number can be a measurement, not an opener.
+    if at > 0 && ((matches!(ch, '\'' | '\u{2018}') && is_word(chars[at - 1]))
+        || (ch == '"' && chars[at - 1].is_numeric())) {
+        return None;
+    }
+    Some(close)
 }
 
-fn closing_quote(chars: &[char], at: usize) -> Option<char> {
-    if escaped(chars, at) {
-        return None;
+fn closes(chars: &[char], at: usize, escaped: bool) -> bool {
+    if escaped {
+        return false;
     }
-    let ch = chars[at];
-    // A straight quote after a word is not an opener (e.g. James' or 6").
-    if matches!(ch, '"' | '\'' | '‘') && at > 0 && is_word(chars[at - 1]) {
-        return None;
-    }
+    let close = chars[at];
+    // An apostrophe inside a contraction cannot close a quoted span.
+    !(matches!(close, '\'' | '\u{2019}') && at + 1 < chars.len() && is_word(chars[at + 1]))
+}
+
+fn delimiter_index(ch: char) -> Option<usize> {
     match ch {
-        '"' => Some('"'),
-        '\'' => Some('\''),
-        '“' => Some('”'),
-        '‘' => Some('’'),
-        '«' => Some('»'),
+        '"' => Some(0),
+        '\'' => Some(1),
+        '\u{201d}' => Some(2),
+        '\u{2019}' => Some(3),
+        '\u{bb}' => Some(4),
         _ => None,
     }
 }
 
-fn closes(chars: &[char], at: usize, close: char) -> bool {
-    if chars[at] != close || escaped(chars, at) {
-        return false;
+/// Compute the nearest eligible closer strictly after each possible opener.
+/// Escape parity and suffix lookup each take one pass, including malformed
+/// messages made entirely of unmatched openers or backslashes.
+fn matched_ends(chars: &[char]) -> Vec<Option<usize>> {
+    let mut escaped = Vec::with_capacity(chars.len());
+    let mut odd = false;
+    for &ch in chars {
+        escaped.push(odd);
+        odd = if ch == '\\' { !odd } else { false };
     }
-    // An apostrophe inside a contraction cannot close a quoted span.
-    if matches!(close, '"' | '\'' | '’') && at + 1 < chars.len() && is_word(chars[at + 1]) {
-        return false;
+    let mut next = [None; 5];
+    let mut ends = vec![None; chars.len()];
+    for at in (0..chars.len()).rev() {
+        if let Some(close) = closing_quote(chars, at, escaped[at]) {
+            if let Some(index) = delimiter_index(close) {
+                ends[at] = next[index];
+            }
+        }
+        if let Some(index) = delimiter_index(chars[at]) {
+            if closes(chars, at, escaped[at]) {
+                next[index] = Some(at);
+            }
+        }
     }
-    true
+    ends
 }
 
 fn push_span(out: &mut Vec<VoiceSpan>, role: VoiceRole, raw: &[char]) {
@@ -83,15 +113,12 @@ fn push_span(out: &mut Vec<VoiceSpan>, role: VoiceRole, raw: &[char]) {
 /// quotation state between messages.
 pub(crate) fn split_voice_spans(text: &str) -> Vec<VoiceSpan> {
     let chars: Vec<char> = text.chars().collect();
+    let ends = matched_ends(&chars);
     let mut spans = Vec::new();
     let mut i = 0;
     let mut narration_start = 0;
     while i < chars.len() {
-        let Some(close) = closing_quote(&chars, i) else {
-            i += 1;
-            continue;
-        };
-        let Some(end) = ((i + 1)..chars.len()).find(|&j| closes(&chars, j, close)) else {
+        let Some(end) = ends[i] else {
             i += 1;
             continue;
         };
@@ -267,5 +294,29 @@ mod planner_tests {
         assert!(plan_voice_parts(input, "kitty", "kitty", 10, |s| Ok(vec![s.to_string()])).is_err());
         assert!(plan_voice_parts(input, "kitty", "amelia", 10, |_| Err("chunker failed".into())).is_err());
         assert!(plan_voice_parts("  ", "kitty", "amelia", 10, |s| Ok(vec![s.to_string()])).is_err());
+    }
+}
+
+
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+    #[test]
+    fn straight_double_quotes_route_dialogue_next_to_japanese_words() {
+        let spans = split_voice_spans("\u{5f7c}\u{5973}\u{306f}\"\u{3053}\u{3093}\u{306b}\u{3061}\u{306f}\"\u{3068}\u{8a00}\u{3063}\u{305f}\u{3002}");
+        assert_eq!(spans.iter().map(|s| s.role).collect::<Vec<_>>(), vec![VoiceRole::Narration, VoiceRole::Dialogue, VoiceRole::Narration]);
+        assert_eq!(spans[1].text, "\u{3053}\u{3093}\u{306b}\u{3061}\u{306f}");
+        let spans = split_voice_spans("\"\u{3053}\u{3093}\u{306b}\u{3061}\u{306f}\"\u{3068}\u{5f7c}\u{5973}\u{306f}\u{8a00}\u{3063}\u{305f}\u{3002}");
+        assert_eq!(spans.iter().map(|s| s.role).collect::<Vec<_>>(), vec![VoiceRole::Dialogue, VoiceRole::Narration]);
+    }
+
+    #[test]
+    fn long_malformed_openers_and_escapes_keep_all_text() {
+        for input in ["\u{201c}".repeat(54_000), "\\".repeat(54_000)] {
+            let start = std::time::Instant::now();
+            let spans = split_voice_spans(&input);
+            assert_eq!(spans, vec![VoiceSpan { role: VoiceRole::Narration, text: input }]);
+            assert!(start.elapsed() < std::time::Duration::from_secs(5), "malformed quotes must not trigger quadratic scans");
+        }
     }
 }

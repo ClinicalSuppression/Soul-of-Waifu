@@ -9,7 +9,7 @@ import { stripReasoningForPrompt } from '../utils/reasoning-tags';
 import { splitTtsChunks, livePhrases } from '../utils/tts-chunks';
 import { analyzeEnvelope } from '../sowlive/voice';
 import type { SpeakParams } from '../utils/tts-model-registry';
-import { dualVoiceForMode, isDualVoice, sanitizeVoiceMarkup, voiceForSpeechRequest, permitsBrowserFallback } from '../utils/tts-dual-voice';
+import { dualVoiceForMode, isDualVoice, sanitizeVoiceMarkup, voiceForSpeechRequest, permitsBrowserFallback, prepareBoundedVoiceText } from '../utils/tts-dual-voice';
 export type TtsVoicingMode =
   | 'Voice Everything'
   | 'Voice Only Quotes'
@@ -702,14 +702,9 @@ class TtsStore {
     const capLimit = extraNum('chunk_limit', 900, 100, 2000);
     const capMax = extraNum('max_chunks', 60, 1, 60);
     const capChars = capMax * capLimit;
-    if ([...filtered].length > capChars) {
-      const parts = splitTtsChunks(filtered, capLimit);
-      let acc = '';
-      for (const part of parts) {
-        if ([...acc].length + [...part].length + 1 > capChars) break;
-        acc = acc ? acc + ' ' + part : part;
-      }
-      filtered = acc || [...filtered].slice(0, capChars).join('');
+    const prepared = prepareBoundedVoiceText(filtered, dual, capChars, capLimit, splitTtsChunks);
+    filtered = prepared.text;
+    if (prepared.truncated) {
       try {
         sow_toast(
           i18n.t.modalVoice.toasts.textTruncated.replace('{chars}', String([...filtered].length)),

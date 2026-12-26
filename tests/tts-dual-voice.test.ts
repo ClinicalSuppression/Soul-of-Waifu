@@ -61,3 +61,25 @@ test('empty explicit dialogue ID is not silently defaulted',async()=>{
  assert.equal(customDialogueVoice({...cfg,custom_voice:''},false),'alloy');
  assert.equal(customDialogueVoice({...cfg,custom_dual_voice_enabled:false,custom_voice:''},true),'alloy');
 });
+
+
+test('complete mixed speech keeps its terminal quote for backend role planning',async()=>{
+ const { prepareBoundedVoiceText }=await import('../src/lib/utils/tts-dual-voice.ts');
+ const raw='"'+'a'.repeat(54_000)+'"';
+ assert.deepEqual(prepareBoundedVoiceText(raw,true,54_000,900,()=>{throw new Error('must not chunk mixed text in frontend');}),{text:raw,truncated:false});
+ const short=prepareBoundedVoiceText('abcdef',false,4,2,()=>['ab','cd','ef']);
+ assert.deepEqual(short,{text:'ab',truncated:true});
+});
+
+test('invalid dual-voice draft can close without persisting, but Save remains blocked',async()=>{
+ const { readFileSync }=await import('node:fs');
+ const source=readFileSync(new URL('../src/lib/components/modals/VoiceModal.svelte',import.meta.url),'utf8');
+ const begin=source.indexOf('  function close() {');
+ const end=source.indexOf('  function handleKeydown',begin);
+ assert.ok(begin>=0 && end>begin);
+ let wrote=0,closed=0,clear=0;
+ new Function('clearClip','charData','showModels','collectFields','validateDualVoiceDraft','writeMirrors','dialogStore',source.slice(begin,end)+'\nclose();')(
+  ()=>clear++,{id:'demo'},false,()=>({}),()=>false,()=>wrote++,{closeModal:()=>closed++});
+ assert.equal(clear,1);assert.equal(wrote,0);assert.equal(closed,1);
+ assert.match(source,/function saveSettings\(\) \{[\s\S]*?if \(!validateDualVoiceDraft\(fields\)\) return;/);
+});

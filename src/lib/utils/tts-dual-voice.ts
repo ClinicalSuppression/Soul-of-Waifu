@@ -65,3 +65,19 @@ export function voiceForSpeechRequest(engine: string, voice: string | undefined,
 export function permitsBrowserFallback(engine: string, extra: Record<string, unknown>, dual: boolean): boolean {
   return !dual && !extra.rvc_strict && !['Piper','Supertonic','Kokoro','Pocket TTS','Fish Audio'].includes(engine);
 }
+
+
+/** Only legacy single-voice requests may be truncated before backend chunking.
+ * Mixed requests need their complete closing delimiters for role assignment;
+ * the native planner enforces the same bounded number of synthesis chunks.
+ */
+export function prepareBoundedVoiceText(text:string, dual:boolean, capChars:number, capLimit:number,
+    split: (text:string, limit:number)=>string[]): {text:string;truncated:boolean} {
+  if (dual || [...text].length <= capChars) return {text,truncated:false};
+  let acc = '';
+  for (const part of split(text, capLimit)) {
+    if ([...acc].length + [...part].length + 1 > capChars) break;
+    acc = acc ? acc + ' ' + part : part;
+  }
+  return {text:acc || [...text].slice(0,capChars).join(''),truncated:true};
+}
