@@ -1746,7 +1746,7 @@ export class CallingStore {
       customRegex: sys?.ttsCustomRegex || '',
       langHint: (char as any)?.tts_lang || (i18n.localeTag),
       volume: (char as any)?.tts_volume ?? 100,
-      speak: buildSpeakParams(char),
+      speak: buildSpeakParams(char, { allowDualVoice: true }),
       persist: false,
     };
   }
@@ -1802,12 +1802,15 @@ export class CallingStore {
       this.state = 'SPEAKING';
       this.isAudioPlaying = true;
     }
-    const messageId = `call_${Date.now()}`;
+    const turn = this.turnEpoch;
+    const messageId = `call_${Date.now()}_${turn}`;
+    const ownsPlayback = () => !this.callIsStopped && this.turnEpoch === turn && this.callTtsMessageId === messageId;
     this.callTtsMessageId = messageId;
     this.startLipsyncLoop();
     void ttsStore
       .speakMessage(char.name || 'Character', messageId, text, this.buildCallTtsOpts(char))
       .then((entry) => {
+        if (!ownsPlayback()) return;
         if (!entry) {
           this.stopLipsyncLoop();
           this.mouthOpen = 0;
@@ -1823,6 +1826,7 @@ export class CallingStore {
         }
       })
       .catch((err: any) => {
+        if (!ownsPlayback()) return;
         this.stopLipsyncLoop();
         this.mouthOpen = 0;
         this.isAudioPlaying = false;
@@ -1836,7 +1840,7 @@ export class CallingStore {
         this.onTtsPlaybackFinished();
       });
     this.ttsWatchdog = setTimeout(() => {
-      if (this.state === 'SPEAKING' && !ttsStore.speakingMessageId && !ttsStore.synthesizingMessageId) {
+      if (ownsPlayback() && this.state === 'SPEAKING' && !ttsStore.speakingMessageId && !ttsStore.synthesizingMessageId) {
         void ttsStore.stop();
         this.onTtsPlaybackFinished();
       }
