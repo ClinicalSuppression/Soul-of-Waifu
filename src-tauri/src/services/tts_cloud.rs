@@ -619,7 +619,7 @@ mod dual_voice_tests {
         let stock=custom_synthesis_parts("She says. \"Hello!\"", "kitty", &json!({}), &opts).unwrap();
         assert_eq!(stock.len(),1);
         assert_eq!(stock[0].voice,"kitty");
-        assert_eq!(stock[0].text,"She says. \"Hello!\"");
+        assert_eq!(stock[0].text, tts_engine::plan_chunks("She says. \"Hello!\"", &opts).unwrap()[0]);
         let err=custom_synthesis_parts("Hello", "kitty", &json!({"dual_voice_enabled":true,"narrator_voice":"amelia","rvc_enabled":true}),&opts).unwrap_err();
         assert!(err.contains("CUSTOM_NARRATOR_RVC"));
     }
@@ -642,5 +642,20 @@ mod dual_voice_tests {
         let err=synth_custom(text,&url,"local-test","neutts-mini-1","kitty",&extra,&opts,crate::services::tts_cancel::begin()).await.unwrap_err();
         assert!(err.contains("CUSTOM_HTTP_500"));
         assert_eq!(thread.join().unwrap().len(),2);
+        // Token zero is always cancelled, without changing the global token state.
+        let cancelled=synth_custom(text,"http://127.0.0.1:1/v1","local-test","neutts-mini-1","kitty",&extra,&opts,0).await.unwrap_err();
+        assert_eq!(cancelled,"TTS_CANCELLED");
+    }
+
+    #[test]
+    fn long_quote_is_split_only_after_voice_assignment() {
+        let opts=tts_engine::ChunkOpts{limit:100,pause_ms:10,max_chunks:60};
+        let extra=json!({"dual_voice_enabled":true,"narrator_voice":"amelia"});
+        let msg=format!("She begins. “{}” She finishes.", "A long sentence. ".repeat(25));
+        let parts=custom_synthesis_parts(&msg,"kitty",&extra,&opts).unwrap();
+        assert_eq!(parts.first().unwrap().voice,"amelia");
+        assert_eq!(parts.last().unwrap().voice,"amelia");
+        assert!(parts[1..parts.len()-1].iter().all(|p|p.voice=="kitty" && p.text.chars().count()<=100));
+        assert!(parts.len()>4);
     }
 }
