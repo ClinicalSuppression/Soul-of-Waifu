@@ -1,3 +1,4 @@
+import { dualVoiceFormattingBlocks } from '../utils/tts-live-dual-voice';
 import type { ChatMessage, MessageSender, InputMode, DiceRollResult } from '../types/chat';
 import { charactersStore, compareShardMessages } from './characters.svelte';
 import { dialogStore } from './dialog.svelte';
@@ -46,7 +47,7 @@ import { branchChat, mutateVariables, isTauri, translateText, setMessageExtra, b
 import { updateAfterResponse as soulMemoryUpdateAfterResponse } from '../soul-memory-agent';
 import { i18n } from '../i18n/translations.svelte';
 import { FOLDER_ALL, FOLDER_FAVORITES, isCustomFolder, normalizeFolderName } from '../i18n/chat-folders';
-import { ttsStore } from './tts.svelte';
+import { ttsStore, type LiveStreamOwner, type MixedAudioOwner } from './tts.svelte';
 import { buildSpeakParams } from '../utils/tts-model-registry';
 import { memoryStore } from './memory.svelte';
 import { sow_toast } from './toast.svelte';
@@ -167,6 +168,8 @@ export interface CharacterItem {
   custom_api_key?: string;
   custom_model?: string;
   custom_voice?: string;
+  custom_dual_voice_enabled?: boolean;
+  custom_narrator_voice?: string;
   custom_response_format?: string;
   custom_speed?: number;
   custom_instructions?: string;
@@ -958,7 +961,7 @@ class ChatStore {
       imageAttachments: previewAtt.images.length > 0 ? previewAtt.images : undefined,
       lorebooks: userData?.lorebooks || {},
       directorNote: note,
-      extraSystemBlocks: [...memoryBlocks],
+      extraSystemBlocks: [...memoryBlocks, ...dualVoiceFormattingBlocks({ ...char, ...(shard || {}) }, settingsStore.system.ttsVoicingMode)],
       toolSystemBlock: (() => {
         if (!settingsStore.tools?.enableToolCalling) return '';
         const toolBlock = buildToolCapabilitiesPrompt(resolveEnabledTools());
@@ -2607,7 +2610,7 @@ class ChatStore {
       imageAttachments: sendAtt?.images && sendAtt.images.length > 0 ? sendAtt.images : undefined,
       lorebooks: userData?.lorebooks || {},
       directorNote: directorNote || '',
-      extraSystemBlocks: [...memoryBlocks],
+      extraSystemBlocks: [...memoryBlocks, ...dualVoiceFormattingBlocks({ ...char, ...(shard || {}) }, settingsStore.system.ttsVoicingMode)],
       toolSystemBlock: (() => {
         if (!settingsStore.tools?.enableToolCalling) return '';
         const toolBlock = buildToolCapabilitiesPrompt(resolveEnabledTools());
@@ -2804,6 +2807,7 @@ class ChatStore {
     variantId?: string;
 
     persistAppend?: boolean;
+    liveVariantPersistence?: Promise<boolean>;
 
     removeOnEmptyAbort?: boolean;
 
@@ -2828,6 +2832,7 @@ class ChatStore {
     };
     let snapForPersist: Record<string, any> | undefined;
     let liveTts = false;
+    let liveOwner:LiveStreamOwner|null=null;
     try {
       const modules: any = (settingsStore as any).modules;
       const regenerate = opts.persistAppend === false;
@@ -2969,7 +2974,9 @@ class ChatStore {
           live().text = '';
         }
       }
+      if(!sameOrigin())return false;
       liveTts = this.startLiveTts(live());
+      if(liveTts)liveOwner=ttsStore.captureLiveOwner(charMessage.id);
       const writeText = (full: string) => {
         const display = stripPartialStateTag(full);
         const target = live();
@@ -2991,7 +2998,7 @@ class ChatStore {
 
       const promptWaitText = i18n.t.chat.promptProcessing;
       let promptWaitTimer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
-        if (!(live().text || '').trim()) live().text = promptWaitText;
+        if (sameOrigin() && !(live().text || '').trim()) live().text = promptWaitText;
       }, 5000);
       const clearPromptWait = () => {
         if (promptWaitTimer) {
@@ -3007,10 +3014,12 @@ class ChatStore {
           {
             sessionId,
             signal: this.streamAbortController?.signal,
+            onRoundStart: () => { if(liveOwner && sameOrigin()) ttsStore.beginLiveRound(liveOwner.id,liveOwner.epoch); },
             onText: (delta, full) => {
+              if(!sameOrigin())return;
               clearPromptWait();
               writeText(full);
-              if (liveTts) ttsStore.pushLiveText(full);
+              if (liveOwner) ttsStore.pushLiveText(full,liveOwner);
               void broadcastWebBridgeEvent('chunk', {
                 character: char.name,
                 id: live().id,
@@ -3018,6 +3027,7 @@ class ChatStore {
               });
             },
             onThought: (_delta, full) => {
+              if(!sameOrigin())return;
               const target = live();
               target.thought = full;
               if (opts.variantId !== undefined && Array.isArray(target.variants)) {
@@ -3075,10 +3085,14 @@ class ChatStore {
         );
       } catch (err) {
         clearPromptWait();
-        if ((live().text || '') === promptWaitText) live().text = '';
+        if (sameOrigin() && (live().text || '') === promptWaitText) live().text = '';
         throw err;
       }
       clearPromptWait();
+      if(!sameOrigin()){
+        if(liveOwner)ttsStore.cancelLiveStream(liveOwner);
+        return false;
+      }
       const speech: string = result.text;
       let thought: string = result.thought;
       const turnToolUses: ShardToolUse[] = (result.toolResults || []).map((r) => ({
@@ -3238,9 +3252,13 @@ class ChatStore {
           appLogger.warn('chat', `current_emotion persist failed: ${shortErr(e)}`);
         }
       }
+      if(!sameOrigin()){
+        if(liveOwner)ttsStore.cancelLiveStream(liveOwner);
+        return false;
+      }
       live().isStreaming = false;
-      if (liveTts) {
-        void this.completeLiveTts(live());
+      if(liveOwner) {
+        void this.completeLiveTts(live(),liveOwner,sameOrigin,opts.liveVariantPersistence);
       }
       if (this.isCurrentTurn(epoch)) {
         this.isStreaming = false;
@@ -3256,10 +3274,11 @@ class ChatStore {
       });
       return true;
     } catch (err: any) {
-      const msg = String(err?.message || err);
-      if (liveTts) {
-        try { ttsStore.cancelLiveStream(); } catch {}
+      if (liveOwner) {
+        try { ttsStore.cancelLiveStream(liveOwner); } catch {}
       }
+      if(!sameOrigin())return false;
+      const msg = String(err?.message || err);
       if (msg === 'ABORTED') {
         const cur = live();
         cur.isStreaming = false;
@@ -3358,7 +3377,42 @@ class ChatStore {
   private lastAutoSummaryFailToast = 0;
 
 
-  private autoSpeakCharacter(charMessage: ChatMessage): void {
+  captureMixedAudioOwner(charMessage: ChatMessage, variantPersistence?: Promise<boolean>): MixedAudioOwner | undefined {
+    const originChar = this.activeCharacter?.name || '';
+    const shard = charactersStore.activeShard;
+    const originChat = shard?.current_chat || 'default';
+    const charName = shard?.character_name || originChar;
+    if (!charName) return undefined;
+    const messageId = charMessage.id;
+    const text = charMessage.text;
+    const variant = charMessage.current_variant_id || 'default';
+    let audioRef = charMessage.tts_audio;
+    let expectedAudio = [...(audioRef || [])];
+    const isCurrent = () => (this.activeCharacter?.name || '') === originChar &&
+      (charactersStore.activeShard?.character_name || originChar) === charName &&
+      (charactersStore.activeShard?.current_chat || 'default') === originChat &&
+      this.messages.find(m => m.id === messageId) === charMessage &&
+      !charMessage.isStreaming && charMessage.text === text &&
+      (charMessage.current_variant_id || 'default') === variant &&
+      charMessage.tts_audio === audioRef &&
+      (charMessage.tts_audio || []).length === expectedAudio.length &&
+      (charMessage.tts_audio || []).every((path, i) => path === expectedAudio[i]);
+    return {
+      characterName: charName,
+      isCurrent,
+      attach: async (path) => {
+        if (!isCurrent() || (variantPersistence && !await variantPersistence) || !isCurrent()) return false;
+        if (!await charactersStore.attachLiveMessageAudioIfCurrent(charName, originChat, messageId, variant, text, expectedAudio, path)) return false;
+        if (!isCurrent()) return false;
+        charMessage.tts_audio = [path];
+        audioRef = charMessage.tts_audio;
+        expectedAudio = [path];
+        return true;
+      },
+    };
+  }
+
+  private autoSpeakCharacter(charMessage: ChatMessage, variantPersistence?: Promise<boolean>): void {
     try {
       if ((settingsStore.system as any).ttsAutoSpeak === false) return;
       const shard: any = charactersStore.activeShard;
@@ -3380,13 +3434,15 @@ class ChatStore {
       const translatorOn = resolveTranslateEngine(sys?.translatorEngine) !== null;
       const targetLang = normalizeTranslateTarget(sys?.translatorTargetLang);
       const voiceOf = { ...(this.activeCharacter as any), ...(shard || {}) };
+      const audioOrigin = shard?.character_name || this.activeCharacter?.name || charMessage.senderName;
       void ttsStore.speakMessage(charMessage.senderName, charMessage.id, text, {
         voiceType: shard?.voice_type || (this.activeCharacter as any)?.voice_type,
         mode: sys?.ttsVoicingMode || 'Voice Everything',
         customRegex: sys?.ttsCustomRegex || '',
         langHint: translatorOn ? (targetLang === 'English' ? 'en-US' : 'ru-RU') : 'ru-RU',
         volume: shard?.tts_volume ?? (this.activeCharacter as any)?.tts_volume ?? 100,
-        speak: buildSpeakParams(voiceOf),
+        speak: buildSpeakParams(voiceOf, { allowDualVoice: true }),
+        mixedAudioOwner: this.captureMixedAudioOwner(charMessage, variantPersistence),
       }).then(async (entry) => {
         if (entry) {
           charMessage.tts_audio = [entry];
@@ -3396,7 +3452,7 @@ class ChatStore {
             const b64 = await readFileBase64(entry, 24 * 1024 * 1024);
             void broadcastWebBridgeEvent('audio', {
               data: b64,
-              character: this.activeCharacter?.name || charMessage.senderName,
+              character: audioOrigin,
               message_id: charMessage.id,
             });
           } catch {}
@@ -3426,7 +3482,7 @@ class ChatStore {
       customRegex: sys?.ttsCustomRegex || '',
       langHint: translatorOn ? (targetLang === 'English' ? 'en-US' : 'ru-RU') : 'ru-RU',
       volume: shard?.tts_volume ?? (this.activeCharacter as any)?.tts_volume ?? 100,
-      speak: buildSpeakParams(voiceOf),
+      speak: buildSpeakParams(voiceOf, { allowDualVoice: true }),
     };
   }
 
@@ -3468,20 +3524,41 @@ class ChatStore {
     }
   }
 
-  private async completeLiveTts(charMessage: ChatMessage): Promise<void> {
+  private async completeLiveTts(charMessage: ChatMessage,owner:LiveStreamOwner,sameOrigin:()=>boolean,variantPersistence?:Promise<boolean>): Promise<void> {
+    const originChar = this.activeCharacter?.name || '';
+    const originChat = (charactersStore.activeShard as any)?.current_chat || 'default';
+    const charName = (charactersStore.activeShard as any)?.character_name || originChar;
+    const originalText = charMessage.text;
+    const originalVariant = charMessage.current_variant_id || 'default';
+    const originalAudio = charMessage.tts_audio;
+    const expectedAudio = [...(originalAudio || [])];
+    const sameAudio = () => charMessage.tts_audio === originalAudio &&
+      (charMessage.tts_audio || []).length === expectedAudio.length &&
+      (charMessage.tts_audio || []).every((path, i) => path === expectedAudio[i]);
+    const sameMessage = () =>
+      (this.activeCharacter?.name || '') === originChar &&
+      ((charactersStore.activeShard as any)?.current_chat || 'default') === originChat &&
+      this.messages.find((m) => m.id === charMessage.id) === charMessage &&
+      charMessage.text === originalText && (charMessage.current_variant_id || 'default') === originalVariant &&
+      !charMessage.isStreaming;
     try {
-      const merged = await ttsStore.finishLiveStream();
+      const finished = await ttsStore.finishLiveStream({expectedId:owner.id,expectedEpoch:owner.epoch});
+      if(finished.status==='halted' || finished.status==='cancelled') return;
+      const merged=finished.audioPath;
       if (merged) {
+        // A new turn in this chat need not invalidate the completed recording
+        // of an unchanged prior message. Never attach to a replacement variant.
+        if (variantPersistence && !await variantPersistence) return;
+        if (!charName || !sameMessage() || !sameAudio()) return;
+        if (!await charactersStore.attachLiveMessageAudioIfCurrent(
+          charName, originChat, charMessage.id, originalVariant, originalText, expectedAudio, merged,
+        )) return;
+        if (!sameMessage() || !sameAudio()) return;
         charMessage.tts_audio = [merged];
-        const charName = (charactersStore.activeShard as any)?.character_name || this.activeCharacter?.name || '';
-        if (charName) {
-          try {
-            await setMessageExtra(charName, charMessage.id, 'tts_audio', [merged]);
-          } catch {}
-        }
         try {
           const { readFileBase64 } = await import('../ipc');
           const b64 = await readFileBase64(merged, 24 * 1024 * 1024);
+          if (!sameMessage() || charMessage.tts_audio?.[0] !== merged) return;
           void broadcastWebBridgeEvent('audio', {
             data: b64,
             character: charName || charMessage.senderName,
@@ -3490,7 +3567,8 @@ class ChatStore {
         } catch {}
         return;
       }
-      if (ttsStore.hasLiveAudio()) {
+      if (!sameOrigin() || !sameMessage()) return;
+      if (finished.played) {
         const text = this.ttsExpandMacros(charMessage.text || '');
         if (text) ttsStore.cacheText(charMessage.id, text);
         return;
@@ -3498,7 +3576,7 @@ class ChatStore {
       const text = this.ttsExpandMacros(charMessage.text || '');
       if (text) {
         ttsStore.cacheText(charMessage.id, text);
-        this.autoSpeakCharacter(charMessage);
+        this.autoSpeakCharacter(charMessage, variantPersistence);
       }
     } catch (err) {
       appLogger.warn('chat', `live TTS finish failed: ${shortErr(err)}`);
@@ -4037,7 +4115,7 @@ class ChatStore {
     }
     msg.tts_audio = [];
     if (this.activeCharacter?.name) {
-      void ttsStore.invalidateMessageAudio(this.activeCharacter.name, msgId);
+      void ttsStore.invalidateMessageAudio(this.activeCharacter.name, msgId, this.activeChatId);
     }
 
     if (await charactersStore.switchVariantInActiveShard(msgId, dirNum) !== null) {
@@ -4163,7 +4241,7 @@ class ChatStore {
     const stashedEmotion = msg.emotion;
     msg.tts_audio = [];
     if (this.activeCharacter?.name) {
-      void ttsStore.invalidateMessageAudio(this.activeCharacter.name, msgId);
+      void ttsStore.invalidateMessageAudio(this.activeCharacter.name, msgId, this.activeChatId);
     }
     msg.text = '';
     msg.thought = '';
@@ -4182,6 +4260,8 @@ class ChatStore {
     });
 
     const regenUserFiles = ((this.messages.find((m) => m.id === promptUserId)?.attachments || []) as ShardMessageAttachment[]);
+    let resolveVariantPersistence!: (ok:boolean) => void;
+    const liveVariantPersistence = new Promise<boolean>((resolve) => { resolveVariantPersistence = resolve; });
     const ok = await this.streamTurn({
       prompt,
       charMessage: msg,
@@ -4190,6 +4270,7 @@ class ChatStore {
       excludeUserId: promptUserId,
       variantId: newVariantId,
       persistAppend: false,
+      liveVariantPersistence,
       turnEpoch: regenEpoch,
       storedAttachments: regenUserFiles,
     });
@@ -4214,8 +4295,10 @@ class ChatStore {
         }
       }
       try {
-        await charactersStore.regenerateVariantInActiveShard(msgId, msg.text, msg.emotion, msg.thought);
+        const persistedId = await charactersStore.regenerateVariantInActiveShard(msgId, msg.text, msg.emotion, msg.thought);
+        resolveVariantPersistence(persistedId === newVariantId);
       } catch (err) {
+        resolveVariantPersistence(false);
         appLogger.warn('chat', `regenerate variant persist failed: ${shortErr(err)}`);
         sow_toast(i18n.t.chat.persistFailText, i18n.t.chat.persistFailTitle, 'warning', 5000);
       }
@@ -4243,6 +4326,7 @@ class ChatStore {
       msg.current_variant_id = typeof cur === 'string' ? 'default' : cur?.variant_id || 'default';
       msg.thought = typeof cur === 'string' ? undefined : (cur?.thought ?? stashedThought);
     }
+    resolveVariantPersistence(false);
   }
 
   async retryMessage(msgId: string) {
@@ -4394,7 +4478,7 @@ class ChatStore {
     msg.text = trimmed;
     msg.tts_audio = [];
     if (this.activeCharacter?.name) {
-      void ttsStore.invalidateMessageAudio(this.activeCharacter.name, msgId);
+      void ttsStore.invalidateMessageAudio(this.activeCharacter.name, msgId, this.activeChatId);
     }
     if (msg.variants && msg.currentVariantIndex !== undefined && msg.variants[msg.currentVariantIndex] !== undefined) {
       const v = msg.variants[msg.currentVariantIndex];

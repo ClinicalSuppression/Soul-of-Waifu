@@ -410,6 +410,24 @@ pub async fn synth_edge(text: &str, voice: &str, chunk: &tts_engine::ChunkOpts, 
     tts_engine::concat_samples(parts, chunk.pause_ms)
         .ok_or_else(|| "EDGE_EMPTY: no audio frames received.".to_string())
 }
+fn custom_synthesis_parts(
+    text: &str,
+    voice: &str,
+    extra: &serde_json::Value,
+    chunk: &tts_engine::ChunkOpts,
+) -> Result<Vec<crate::services::tts_dialogue::VoicePart>, String> {
+    use crate::services::tts_dialogue::{plan_voice_parts, VoicePart};
+    if extra.get("dual_voice_enabled").and_then(|v| v.as_bool()) != Some(true) {
+        return Ok(tts_engine::plan_chunks(text, chunk)?.into_iter()
+            .map(|text| VoicePart { text, voice: voice.to_string() }).collect());
+    }
+    if extra.get("rvc_enabled").and_then(|v| v.as_bool()) == Some(true) {
+        return Err("CUSTOM_NARRATOR_RVC: separate narrator voice is incompatible with RVC.".to_string());
+    }
+    let narrator = extra.get("narrator_voice").and_then(|v| v.as_str()).unwrap_or("");
+    plan_voice_parts(text, voice, narrator, chunk.max_chunks, |text| tts_engine::plan_chunks(text, chunk))
+}
+
 pub async fn synth_custom(
     text: &str,
     base_url: &str,
@@ -428,7 +446,8 @@ pub async fn synth_custom(
         return Err("CUSTOM_URL: Base URL must start with http(s)://.".to_string());
     }
     let model = if model.trim().is_empty() { "tts-1" } else { model.trim() };
-    let voice = if voice.trim().is_empty() { "alloy" } else { voice.trim() };
+    let dual = extra.get("dual_voice_enabled").and_then(|v| v.as_bool()) == Some(true);
+    let voice = if !dual && voice.trim().is_empty() { "alloy" } else { voice.trim() };
     let endpoint = if base.ends_with("/audio/speech") || base.ends_with("/speech") {
         base.to_string()
     } else if base == "https://api.openai.com" || base == "http://api.openai.com" {
@@ -442,18 +461,21 @@ pub async fn synth_custom(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "wav".to_string());
-    let chunks = tts_engine::plan_chunks(text, chunk)?;
+    let requests = custom_synthesis_parts(text, voice, extra, chunk)?;
     let mut parts: Vec<(Vec<f32>, i32)> = Vec::new();
-    for (i, part) in chunks.iter().enumerate() {
+    for (i, part) in requests.iter().enumerate() {
         if crate::services::tts_cancel::is_cancelled(cancel_token) {
             return Err("TTS_CANCELLED".to_string());
         }
-        let attempt = synth_custom_single(part, &endpoint, api_key, model, voice, extra, response_format.clone()).await;
+        let attempt = synth_custom_single(&part.text, &endpoint, api_key, model, &part.voice, extra, response_format.clone()).await;
+        if crate::services::tts_cancel::is_cancelled(cancel_token) {
+            return Err("TTS_CANCELLED".to_string());
+        }
         match attempt {
             Ok(v) => parts.push(v),
-            Err(e) => return Err(format!("{} (chunk {}/{})", e, i + 1, chunks.len())),
+            Err(e) => return Err(format!("{} (chunk {}/{})", e, i + 1, requests.len())),
         }
-        if i + 1 < chunks.len() {
+        if i + 1 < requests.len() {
             tokio::time::sleep(Duration::from_millis(150)).await;
         }
     }
@@ -518,4 +540,173 @@ async fn synth_custom_single(
             e, response_format
         )
     })
+}
+
+#[cfg(test)]
+mod dual_voice_tests {
+    use super::*;
+    use serde_json::{json, Value};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    fn wav() -> Vec<u8> {
+        let samples = [1000_i16, -1000, 500, -500];
+        let data_len = (samples.len() * 2) as u32;
+        let mut bytes = Vec::new();
+        bytes.extend(b"RIFF");
+        bytes.extend((36 + data_len).to_le_bytes());
+        bytes.extend(b"WAVEfmt ");
+        bytes.extend(16_u32.to_le_bytes());
+        bytes.extend(1_u16.to_le_bytes());
+        bytes.extend(1_u16.to_le_bytes());
+        bytes.extend(24000_u32.to_le_bytes());
+        bytes.extend(48000_u32.to_le_bytes());
+        bytes.extend(2_u16.to_le_bytes());
+        bytes.extend(16_u16.to_le_bytes());
+        bytes.extend(b"data");
+        bytes.extend(data_len.to_le_bytes());
+        for sample in samples { bytes.extend(sample.to_le_bytes()); }
+        bytes
+    }
+
+    /// A local-only mock OpenAI speech endpoint, with one connection per part.
+    fn mock_speech(count: usize, fail_at: Option<usize>) -> (String, std::thread::JoinHandle<Vec<Value>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let thread = std::thread::spawn(move || {
+            let mut observed = Vec::new();
+            for i in 0..count {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                let mut bytes = Vec::new();
+                let mut buffer = [0_u8;4096];
+                let (header_end, length) = loop {
+                    let n = socket.read(&mut buffer).unwrap();
+                    assert!(n > 0);
+                    bytes.extend_from_slice(&buffer[..n]);
+                    if let Some(end) = bytes.windows(4).position(|w|w==b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&bytes[..end]);
+                        assert!(head.starts_with("POST /v1/audio/speech HTTP/"));
+                        assert!(head.to_ascii_lowercase().contains("authorization: bearer local-test"));
+                        let length = head.lines().find_map(|line| {
+                            let (name,value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length").then(||value.trim().parse::<usize>().unwrap())
+                        }).unwrap();
+                        break (end+4,length);
+                    }
+                };
+                while bytes.len() < header_end+length {
+                    let n=socket.read(&mut buffer).unwrap();
+                    assert!(n>0);
+                    bytes.extend_from_slice(&buffer[..n]);
+                }
+                observed.push(serde_json::from_slice(&bytes[header_end..header_end+length]).unwrap());
+                if fail_at == Some(i) {
+                    socket.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                    break;
+                }
+                let audio = wav();
+                write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",audio.len()).unwrap();
+                socket.write_all(&audio).unwrap();
+            }
+            observed
+        });
+        (format!("http://{}/v1",address),thread)
+    }
+
+    #[test]
+    fn stock_planner_keeps_voice_and_mixed_refuses_rvc() {
+        let opts=tts_engine::ChunkOpts{limit:900,pause_ms:10,max_chunks:60};
+        let stock=custom_synthesis_parts("She says. \"Hello!\"", "kitty", &json!({}), &opts).unwrap();
+        assert_eq!(stock.len(),1);
+        assert_eq!(stock[0].voice,"kitty");
+        assert_eq!(stock[0].text, tts_engine::plan_chunks("She says. \"Hello!\"", &opts).unwrap()[0]);
+        let err=custom_synthesis_parts("Hello", "kitty", &json!({"dual_voice_enabled":true,"narrator_voice":"amelia","rvc_enabled":true}),&opts).unwrap_err();
+        assert!(err.contains("CUSTOM_NARRATOR_RVC"));
+    }
+
+    #[tokio::test]
+    async fn mixed_custom_request_order_and_provider_failure() {
+        let opts=tts_engine::ChunkOpts{limit:900,pause_ms:10,max_chunks:60};
+        let extra=json!({"dual_voice_enabled":true,"narrator_voice":"amelia","response_format":"wav","speed":1.0});
+        let text="She opens the window. \"Good morning!\" She smiles.";
+        let (url,thread)=mock_speech(3,None);
+        let token=crate::services::tts_cancel::begin();
+        let (audio,rate)=synth_custom(text,&url,"local-test","neutts-mini-1","kitty",&extra,&opts,token).await.unwrap();
+        assert_eq!(rate,24000);
+        assert!(!audio.is_empty());
+        let requests=thread.join().unwrap();
+        let pairs:Vec<_>=requests.iter().map(|r|(r["voice"].as_str().unwrap(),r["input"].as_str().unwrap())).collect();
+        assert_eq!(pairs,vec![("amelia","She opens the window."),("kitty","Good morning!"),("amelia","She smiles.")]);
+        assert!(requests.iter().all(|r|r["model"]=="neutts-mini-1" && r["response_format"]=="wav" && r.get("narrator_voice").is_none()));
+        let (url,thread)=mock_speech(2,Some(1));
+        let err=synth_custom(text,&url,"local-test","neutts-mini-1","kitty",&extra,&opts,crate::services::tts_cancel::begin()).await.unwrap_err();
+        assert!(err.contains("CUSTOM_HTTP_500"));
+        assert_eq!(thread.join().unwrap().len(),2);
+        // A malformed imported profile must not send the implicit alloy voice.
+        let missing=synth_custom(text,"http://127.0.0.1:1/v1","local-test","neutts-mini-1","",&extra,&opts,crate::services::tts_cancel::begin()).await.unwrap_err();
+        assert!(missing.contains("CUSTOM_NARRATOR_VOICE"), "{missing}");
+        // Token zero is always cancelled, without changing the global token state.
+        let cancelled=synth_custom(text,"http://127.0.0.1:1/v1","local-test","neutts-mini-1","kitty",&extra,&opts,0).await.unwrap_err();
+        assert_eq!(cancelled,"TTS_CANCELLED");
+    }
+
+    #[tokio::test]
+    async fn full_mixed_audio_never_overwrites_a_second_chat_recording() {
+        // The real native command and a local mock speech provider run in a
+        // child with a private synthetic data root, never the installed app.
+        const ROOT_ENV: &str = "SOW_FULL_MIXED_AUDIO_TEST_ROOT";
+        let root = match std::env::var_os(ROOT_ENV) {
+            Some(root) => std::path::PathBuf::from(root),
+            None => {
+                let parent = std::env::temp_dir();
+                let root = parent.join(format!("sow-full-mixed-audio-test-{}", uuid::Uuid::new_v4()));
+                std::fs::create_dir(&root).unwrap();
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "services::tts_cloud::dual_voice_tests::full_mixed_audio_never_overwrites_a_second_chat_recording", "--nocapture"])
+                    .env(ROOT_ENV,&root).output().unwrap();
+                if root.parent()==Some(parent.as_path()){std::fs::remove_dir_all(&root).unwrap();}
+                assert!(output.status.success(),"{}\n{}",String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));
+                assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+                return;
+            }
+        };
+        crate::services::path_resolver::PathResolver::set_data_root_override(Some(root));
+        let (url,thread)=mock_speech(8,None);
+        let extra=json!({"dual_voice_enabled":true,"narrator_voice":"amelia","response_format":"wav","base_url":url,"api_key":"local-test","model":"neutts-mini-1"});
+        let first=crate::commands::tts_stt::tts_speak("She smiles. \"Hello!\"".into(),"Test".into(),Some("same".into()),Some("Custom".into()),Some("kitty".into()),Some(extra.clone()),Some(true)).await.unwrap();
+        let first=first.audio_path.unwrap();
+        // Mark the first synthetic output so a second write to its path is observable.
+        std::fs::write(&first,b"first chat recording").unwrap();
+        let second=crate::commands::tts_stt::tts_speak("She laughs. \"Goodbye!\"".into(),"Test".into(),Some("same".into()),Some("Custom".into()),Some("kitty".into()),Some(extra.clone()),None).await.unwrap();
+        let second=second.audio_path.unwrap();
+        assert_ne!(first,second,"two chats sharing a logical ID must not share a full mixed recording cache path");
+        assert_eq!(std::fs::read(&first).unwrap(),b"first chat recording");
+        use crate::services::tts_stt::TtsSttService;
+        assert!(TtsSttService::matches_message_audio_file("same",std::path::Path::new(&first).file_name().unwrap().to_str().unwrap()));
+        assert!(TtsSttService::matches_message_audio_file("same",std::path::Path::new(&second).file_name().unwrap().to_str().unwrap()));
+        let preview=crate::commands::tts_stt::tts_speak("She smiles. \"Hello!\"".into(),"Test".into(),Some("preview_123".into()),Some("Custom".into()),Some("kitty".into()),Some(extra.clone()),Some(false)).await.unwrap();
+        assert!(preview.audio_path.unwrap().ends_with("/preview_123.wav"));
+        let mut stock=extra;
+        stock["dual_voice_enabled"]=json!(false);
+        for _ in 0..2 {
+            let ordinary=crate::commands::tts_stt::tts_speak("Hello!".into(),"Test".into(),Some("same".into()),Some("Custom".into()),Some("kitty".into()),Some(stock.clone()),Some(true)).await.unwrap();
+            assert!(ordinary.audio_path.unwrap().ends_with("/same.wav"));
+        }
+        assert_eq!(std::fs::read(&first).unwrap(),b"first chat recording");
+        assert!(std::path::Path::new(&second).is_file());
+        assert_eq!(thread.join().unwrap().len(),8);
+    }
+
+    #[test]
+    fn long_quote_is_split_only_after_voice_assignment() {
+        let opts=tts_engine::ChunkOpts{limit:100,pause_ms:10,max_chunks:60};
+        let extra=json!({"dual_voice_enabled":true,"narrator_voice":"amelia"});
+        let msg=format!("She begins. “{}” She finishes.", "A long sentence. ".repeat(25));
+        let parts=custom_synthesis_parts(&msg,"kitty",&extra,&opts).unwrap();
+        assert_eq!(parts.first().unwrap().voice,"amelia");
+        assert_eq!(parts.last().unwrap().voice,"amelia");
+        assert!(parts[1..parts.len()-1].iter().all(|p|p.voice=="kitty" && p.text.chars().count()<=100));
+        assert!(parts.len()>4);
+    }
 }

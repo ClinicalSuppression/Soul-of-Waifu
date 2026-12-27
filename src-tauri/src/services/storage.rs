@@ -1,7 +1,7 @@
 use base64::Engine;
 use md5::{Digest, Md5};
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -1435,6 +1435,105 @@ impl StorageService {
             Self::save_character_shard_inner(char_name, shard)?;
         Ok(())
     }
+    // Message-wide cache paths predate chat-specific ownership. Hold the shard
+    // lock across discovery and deletion so branching/import cannot introduce
+    // a second owner between the check and cleanup. Retain ambiguous files.
+    pub fn with_message_audio_cleanup(
+        char_name: &str, message_id: &str, chat_id: Option<&str>,
+        cleanup: impl FnOnce(bool, &HashSet<String>) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let char_lock = Self::shard_lock(char_name);
+        let _guard = char_lock.read().unwrap_or_else(|e| e.into_inner());
+        let Ok(shard) = Self::load_character_shard(char_name) else {
+            // Without a readable shard the scope cannot be established.
+            return Ok(());
+        };
+        let mut owners = shard.chats.iter().filter(|(_, chat)| {
+            chat.chat_content.contains_key(message_id) ||
+                chat.chat_content.values().any(|message| message.message_id == message_id)
+        });
+        let owner = owners.next();
+        if owners.next().is_some() { return Ok(()); }
+        let allow_mixed = match chat_id {
+            Some(id) if owner.is_some_and(|(name, chat)| name == id && chat.chat_content.contains_key(message_id)) => true,
+            Some(_) => return Ok(()),
+            // Legacy/live single-voice cleanup has no chat identity; it may
+            // clean ordinary cache names, never generated mixed recordings.
+            None => false,
+        };
+        // Imported messages can keep an old recording path even when their
+        // logical IDs differ. Protect every reference except the exact scoped
+        // origin under the same shard lock as the deletion itself.
+        let mut protected = HashSet::new();
+        for (name, chat) in &shard.chats {
+            for (id, message) in &chat.chat_content {
+                if chat_id == Some(name.as_str()) && id == message_id { continue; }
+                for value in [message.extra.get("tts_audio"), message.extra.get("extra").and_then(|v| v.get("tts_audio"))].into_iter().flatten() {
+                    let paths: Vec<&str> = match value {
+                        serde_json::Value::Array(items) => items.iter().filter_map(|item| item.as_str()).collect(),
+                        serde_json::Value::String(path) => vec![path.as_str()],
+                        _ => Vec::new(),
+                    };
+                    protected.extend(paths.into_iter().filter_map(crate::services::tts_stt::TtsSttService::audio_cache_key));
+                }
+            }
+        }
+        cleanup(allow_mixed, &protected)
+    }
+    // Compare and update under the shard lock shared by variant edits.
+    pub fn set_message_audio_if_current(
+        char_name: &str,
+        chat_id: &str,
+        message_id: &str,
+        expected_variant: &str,
+        expected_text: &str,
+        expected_audio: &[String],
+        audio_path: String,
+    ) -> Result<bool, String> {
+        if chat_id.is_empty() || expected_variant.is_empty() || audio_path.is_empty() {
+            return Ok(false);
+        }
+        let char_lock = Self::shard_lock(char_name);
+        let _guard = char_lock.write().unwrap_or_else(|e| e.into_inner());
+        let mut shard = Self::load_character_shard(char_name)?;
+        let Some(msg) = shard.chats.get_mut(chat_id)
+            .and_then(|session| session.chat_content.get_mut(message_id)) else {
+            return Ok(false);
+        };
+        if msg.current_variant_id != expected_variant ||
+            msg.variants.iter().find(|v| v.variant_id == expected_variant)
+                .map(|v| v.text.as_str()) != Some(expected_text) {
+            return Ok(false);
+        }
+        let expected = serde_json::json!(expected_audio);
+        // Recognize both legacy nested and current flattened audio.
+        // A conflicting recording must never be overwritten.
+        let recorded = [
+            msg.extra.get("tts_audio"),
+            msg.extra.get("extra").and_then(|extra| extra.get("tts_audio")),
+        ];
+        let mut found = false;
+        for audio in recorded.into_iter().flatten().filter(|audio| !audio.is_null()) {
+            found = true;
+            if audio != &expected {
+                return Ok(false);
+            }
+        }
+        if !found && !expected_audio.is_empty() {
+            return Ok(false);
+        }
+        // A queued voice-cache deletion can remove this recording before
+        // the shard-locked attachment runs. Never persist a missing file.
+        if !std::path::Path::new(&audio_path).is_file() {
+            return Ok(false);
+        }
+        if let Some(extra) = msg.extra.get_mut("extra").and_then(serde_json::Value::as_object_mut) {
+            extra.remove("tts_audio");
+        }
+        msg.extra.insert("tts_audio".to_string(), serde_json::json!([audio_path]));
+        Self::save_character_shard_inner(char_name, shard)?;
+        Ok(true)
+    }
     pub fn backfill_message_timestamps(
         char_name: &str,
         chat_id: Option<&str>,
@@ -1536,5 +1635,252 @@ impl StorageService {
             .iter()
             .map(|t| bpe.encode_ordinary(t).len())
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod live_audio_storage_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn audio_invalidation_preserves_duplicate_chat_recordings() {
+        // Use a separate process and a fresh temporary storage root; no user
+        // shard or recording is ever read, changed, or deleted by this test.
+        const ROOT_ENV: &str = "SOW_AUDIO_INVALIDATION_TEST_ROOT";
+        let root = match std::env::var_os(ROOT_ENV) {
+            Some(root) => PathBuf::from(root),
+            None => {
+                let parent = std::env::temp_dir();
+                let root = parent.join(format!("sow-audio-invalidation-test-{}", uuid::Uuid::new_v4()));
+                std::fs::create_dir(&root).unwrap();
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "services::storage::live_audio_storage_tests::audio_invalidation_preserves_duplicate_chat_recordings", "--nocapture"])
+                    .env(ROOT_ENV, &root).output().unwrap();
+                if root.parent() == Some(parent.as_path()) {
+                    std::fs::remove_dir_all(&root).unwrap();
+                }
+                assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+                assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+                return;
+            }
+        };
+        PathResolver::set_data_root_override(Some(root));
+        use crate::services::tts_stt::TtsSttService;
+        use crate::commands::tts_stt::tts_delete_message_audio;
+        let char_name = "Duplicate ID audio fixture";
+        let message_id = "same";
+        let original = TtsSttService::resolve_generation_audio_path(char_name, message_id, Some("1234567890")).unwrap();
+        let other = TtsSttService::resolve_generation_audio_path(char_name, message_id, Some("abcdef0123")).unwrap();
+        std::fs::create_dir_all(original.parent().unwrap()).unwrap();
+        std::fs::write(&original, b"origin").unwrap();
+        std::fs::write(&other, b"branch").unwrap();
+        let message = ShardChatMessage {
+            message_id: message_id.into(), sequence_number: 1, author_name: char_name.into(), is_user: false,
+            current_variant_id: "default".into(),
+            variants: vec![MessageVariant { variant_id: "default".into(), text: "hello".into(), ..Default::default() }],
+            thought: None, emotion: None, timestamp: None, variables_state_before: None,
+            extra: HashMap::from([("tts_audio".into(), json!([original.to_string_lossy()]))]),
+        };
+        let mut session = ShardChatSession::default();
+        session.chat_content.insert(message_id.into(), message);
+        let mut shard = CharacterShard::default();
+        shard.current_chat = "origin".into();
+        shard.chats.insert("origin".into(), session);
+        StorageService::save_character_shard(char_name, shard).unwrap();
+        let branch = StorageService::branch_chat(char_name, "origin", None, Some("branch")).unwrap();
+        assert!(StorageService::get_character_shard(char_name).unwrap().chats[&branch].chat_content.contains_key(message_id));
+        StorageService::set_message_extra(char_name, Some(&branch), message_id, "tts_audio", json!([other.to_string_lossy()])).unwrap();
+        let ordinary = TtsSttService::resolve_message_audio_path(char_name, message_id);
+        std::fs::write(&ordinary, b"legacy duplicate").unwrap();
+        tts_delete_message_audio(char_name.into(), message_id.into(), None, Some(branch.clone())).unwrap();
+        assert!(original.is_file(), "origin recording was deleted while another chat was invalidated");
+        assert!(other.is_file(), "ambiguous branch recording must be retained");
+        assert!(ordinary.is_file(), "shared legacy recording must be retained too");
+        tts_delete_message_audio(char_name.into(), message_id.into(), None, None).unwrap();
+        assert!(original.is_file() && other.is_file() && ordinary.is_file());
+
+        // Generation-specific cancellation still owns exactly its temporary
+        // files, even for a logical ID shared by more than one chat.
+        let canceled = TtsSttService::resolve_generation_audio_path(char_name, message_id, Some("0123456789")).unwrap();
+        let canceled_chunk = canceled.with_file_name(format!("{}_s001.wav", canceled.file_stem().unwrap().to_string_lossy()));
+        std::fs::write(&canceled, b"cancelled").unwrap();
+        std::fs::write(&canceled_chunk, b"cancelled chunk").unwrap();
+        tts_delete_message_audio(char_name.into(), message_id.into(), Some("0123456789".into()), None).unwrap();
+        assert!(!canceled.exists() && !canceled_chunk.exists());
+        assert!(original.is_file() && other.is_file() && ordinary.is_file());
+
+        // A unique, known origin still performs ordinary and mixed cleanup.
+        let mut shard = StorageService::get_character_shard(char_name).unwrap();
+        let mut unique_msg = shard.chats["origin"].chat_content[message_id].clone();
+        unique_msg.message_id = "unique".into();
+        unique_msg.extra.clear();
+        shard.chats.get_mut("origin").unwrap().chat_content.insert("unique".into(), unique_msg);
+        StorageService::save_character_shard(char_name, shard).unwrap();
+        let unique = TtsSttService::resolve_generation_audio_path(char_name, "unique", Some("1234567890")).unwrap();
+        let unique_ordinary = TtsSttService::resolve_message_audio_path(char_name, "unique");
+        std::fs::write(&unique, b"mixed unique").unwrap();
+        std::fs::write(&unique_ordinary, b"ordinary unique").unwrap();
+        tts_delete_message_audio(char_name.into(), "unique".into(), None, Some(branch)).unwrap();
+        assert!(unique.is_file() && unique_ordinary.is_file(), "wrong chat must not delete audio");
+        tts_delete_message_audio(char_name.into(), "unique".into(), None, None).unwrap();
+        assert!(unique.is_file() && !unique_ordinary.exists(), "unscoped legacy cleanup cannot remove mixed audio");
+        std::fs::write(&unique_ordinary, b"ordinary unique").unwrap();
+        tts_delete_message_audio(char_name.into(), "unique".into(), None, Some("origin".into())).unwrap();
+        assert!(!unique.exists() && !unique_ordinary.exists());
+        assert!(original.is_file() && other.is_file() && ordinary.is_file());
+    }
+
+    #[test]
+    fn audio_invalidation_preserves_imported_id_audio_references() {
+        // Isolated child and synthetic local recording files only.
+        const ROOT_ENV: &str = "SOW_IMPORTED_AUDIO_TEST_ROOT";
+        let root = match std::env::var_os(ROOT_ENV) {
+            Some(root) => PathBuf::from(root),
+            None => {
+                let parent = std::env::temp_dir();
+                let root = parent.join(format!("sow-imported-audio-test-{}", uuid::Uuid::new_v4()));
+                std::fs::create_dir(&root).unwrap();
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "services::storage::live_audio_storage_tests::audio_invalidation_preserves_imported_id_audio_references", "--nocapture"])
+                    .env(ROOT_ENV, &root).output().unwrap();
+                if root.parent() == Some(parent.as_path()) { std::fs::remove_dir_all(&root).unwrap(); }
+                assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+                assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+                return;
+            }
+        };
+        PathResolver::set_data_root_override(Some(root));
+        use crate::services::tts_stt::TtsSttService;
+        use crate::commands::tts_stt::tts_delete_message_audio;
+        let char_name="Imported reference fixture";
+        let mid="original";
+        let flat = TtsSttService::resolve_generation_audio_path(char_name, mid, Some("1234567890")).unwrap();
+        let nested = TtsSttService::resolve_generation_audio_path(char_name, mid, Some("abcdef0123")).unwrap();
+        let unreferenced = TtsSttService::resolve_generation_audio_path(char_name, mid, Some("0123456789")).unwrap();
+        let same_chat = TtsSttService::resolve_generation_audio_path(char_name, mid, Some("1234abcdef")).unwrap();
+        let ordinary = TtsSttService::resolve_message_audio_path(char_name, mid);
+        std::fs::create_dir_all(flat.parent().unwrap()).unwrap();
+        for path in [&flat,&nested,&unreferenced,&same_chat,&ordinary] { std::fs::write(path,b"synthetic").unwrap(); }
+        let message = |id: &str, extra: HashMap<String,serde_json::Value>| ShardChatMessage {
+            message_id: id.into(), sequence_number: 1, author_name: char_name.into(), is_user: false,
+            current_variant_id: "default".into(), variants: vec![MessageVariant { variant_id: "default".into(), text: "hello".into(), ..Default::default() }],
+            thought: None, emotion: None, timestamp: None, variables_state_before: None, extra,
+        };
+        let mut origin = ShardChatSession::default();
+        origin.chat_content.insert(mid.into(),message(mid,HashMap::from([("tts_audio".into(),json!([flat.to_string_lossy(),nested.to_string_lossy(),ordinary.to_string_lossy()]))])));
+        let mut shard = CharacterShard::default();
+        shard.current_chat="origin".into(); shard.chats.insert("origin".into(), origin);
+        StorageService::save_character_shard(char_name,shard).unwrap();
+        // The frontend importChatSession retains raw chat_content or messages
+        // without rewriting their IDs or audio references. Persist the exact
+        // resulting flattened/nested shape through the same shard writer.
+        let import_flat = flat.to_string_lossy().replace('\\', "/");
+        let import_nested = format!("app\\data\\tts_audio\\{}\\{}",nested.parent().unwrap().file_name().unwrap().to_string_lossy(),nested.file_name().unwrap().to_string_lossy().to_ascii_uppercase());
+        let mut imported = ShardChatSession::default();
+        imported.chat_content.insert("different-flat".into(),message("different-flat",HashMap::from([("tts_audio".into(),json!([import_flat]))])));
+        imported.chat_content.insert("different-nested".into(),message("different-nested",HashMap::from([("extra".into(),json!({"tts_audio":[import_nested]}))])));
+        let mut shard=StorageService::get_character_shard(char_name).unwrap();
+        shard.chats.insert("imported".into(),imported);
+        shard.chats.get_mut("origin").unwrap().chat_content.insert("different-same-chat".into(),message("different-same-chat",HashMap::from([("tts_audio".into(),json!([same_chat.to_string_lossy(),ordinary.to_string_lossy()]))])));
+        StorageService::save_character_shard(char_name,shard).unwrap();
+        tts_delete_message_audio(char_name.into(),mid.into(),None,None).unwrap();
+        assert!(ordinary.is_file(),"unscoped legacy cleanup cannot delete a referenced file");
+        tts_delete_message_audio(char_name.into(),mid.into(),None,Some("origin".into())).unwrap();
+        assert!(flat.is_file(),"imported different-ID flattened reference lost its recording");
+        assert!(nested.is_file(),"imported different-ID nested reference lost its recording");
+        assert!(same_chat.is_file() && ordinary.is_file(),"different message in the same chat lost its recording");
+        assert!(!unreferenced.exists(),"unreferenced origin generation still needs normal cleanup");
+        let mut shard=StorageService::get_character_shard(char_name).unwrap();
+        shard.chats.get_mut("origin").unwrap().chat_content.remove("different-same-chat");
+        StorageService::save_character_shard(char_name,shard).unwrap();
+        tts_delete_message_audio(char_name.into(),mid.into(),None,Some("origin".into())).unwrap();
+        assert!(!same_chat.exists() && !ordinary.exists(),"unshared cache must remain eligible for ordinary cleanup");
+        assert!(flat.is_file() && nested.is_file());
+    }
+
+    #[test]
+    fn live_audio_guard_checks_disk_state_under_the_shard_lock() {
+        // Run the storage fixture in an isolated child: PathResolver's
+        // process-wide root override must never affect any other test.
+        const ROOT_ENV: &str = "SOW_LIVE_AUDIO_TEST_ROOT";
+        let root = match std::env::var_os(ROOT_ENV) {
+            Some(root) => PathBuf::from(root),
+            None => {
+                let parent = std::env::temp_dir();
+                let root = parent.join(format!("sow-live-audio-test-{}", uuid::Uuid::new_v4()));
+                std::fs::create_dir(&root).unwrap();
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "services::storage::live_audio_storage_tests::live_audio_guard_checks_disk_state_under_the_shard_lock", "--nocapture"])
+                    .env(ROOT_ENV, &root)
+                    .output().unwrap();
+                // Only the freshly created, uniquely named fixture is removed.
+                if root.parent() == Some(parent.as_path()) {
+                    std::fs::remove_dir_all(&root).unwrap();
+                }
+                assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+                assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+                return;
+            }
+        };
+        PathResolver::set_data_root_override(Some(root.clone()));
+        let char_name = "Audio CAS fixture";
+        let message = ShardChatMessage {
+            message_id: "m".into(), sequence_number: 1, author_name: char_name.into(), is_user: false,
+            current_variant_id: "default".into(),
+            variants: vec![MessageVariant { variant_id: "default".into(), text: "old text".into(), ..Default::default() },
+                MessageVariant { variant_id: "regen_0".into(), text: "new text".into(), ..Default::default() }],
+            thought: None, emotion: None, timestamp: None, variables_state_before: None, extra: HashMap::new(),
+        };
+        let mut session = ShardChatSession::default();
+        session.chat_content.insert("m".into(), message);
+        let mut shard = CharacterShard::default();
+        shard.current_chat = "other".into();
+        shard.chats.insert("origin".into(), session.clone());
+        shard.chats.insert("other".into(), session);
+        StorageService::save_character_shard(char_name, shard).unwrap();
+
+        // Real synthetic files exercise the recorder path and the deletion race.
+        let recording = |name: &str| root.join(name).to_string_lossy().replace('\\', "/");
+        let first = recording("first.wav");
+        let next = recording("new.wav");
+        let stale = recording("stale.wav");
+        let premature = recording("premature.wav");
+        let late = recording("late.wav");
+        let deleted = recording("deleted.wav");
+        let directory = recording("directory.wav");
+        for path in [&first, &next, &stale, &premature, &late, &deleted] {
+            std::fs::write(path, b"synthetic").unwrap();
+        }
+        std::fs::remove_file(&deleted).unwrap();
+        std::fs::create_dir(&directory).unwrap();
+        let write = |variant: &str, text: &str, audio: &[String], path: &str| {
+            StorageService::set_message_audio_if_current(char_name, "origin", "m", variant, text, audio, path.into()).unwrap()
+        };
+        assert!(!write("default", "old text", &[], &deleted));
+        assert!(!write("default", "old text", &[], &directory));
+        assert!(!StorageService::get_character_shard(char_name).unwrap().chats["origin"].chat_content["m"].extra.contains_key("tts_audio"));
+        assert!(write("default", "old text", &[], &first));
+        assert!(!write("default", "old text", &[], &stale));
+        assert!(!write("regen_0", "new text", &[first.clone()], &premature));
+
+        // Simulate a variant change committing before the delayed recording.
+        let mut shard = StorageService::get_character_shard(char_name).unwrap();
+        let message = shard.chats.get_mut("origin").unwrap().chat_content.get_mut("m").unwrap();
+        message.current_variant_id = "regen_0".into();
+        message.extra.remove("tts_audio");
+        StorageService::save_character_shard(char_name, shard).unwrap();
+        assert!(!write("default", "old text", &[], &late));
+        assert!(write("regen_0", "new text", &[], &next));
+
+        // An edit with the same variant ID also makes the old text stale.
+        StorageService::edit_chat_message(char_name, Some("origin"), "m", "edited").unwrap();
+        assert!(!write("regen_0", "new text", &[next.clone()], &late));
+        // Keep legacy setter behavior, but disallow replacing a newer recording.
+        StorageService::set_message_extra(char_name, Some("origin"), "m", "tts_audio", json!(["replacement.wav"])).unwrap();
+        assert!(!write("regen_0", "edited", &[next.clone()], &late));
+        let shard = StorageService::get_character_shard(char_name).unwrap();
+        assert_eq!(shard.chats["origin"].chat_content["m"].extra["tts_audio"], json!(["replacement.wav"]));
+        assert!(!shard.chats["other"].chat_content["m"].extra.contains_key("tts_audio"));
     }
 }

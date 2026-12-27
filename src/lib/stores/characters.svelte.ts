@@ -2,6 +2,8 @@ import {
   getCharactersIndex,
   getCharacterShard,
   saveCharacterShard,
+  setMessageAudioIfCurrent,
+  ttsDeleteCharacterAudio,
   renameCharacter as ipcRenameCharacter,
   deleteCharacter as ipcDeleteCharacter,
   deleteChatMessage as ipcDeleteChatMessage,
@@ -21,7 +23,19 @@ import { settingsStore } from './settings.svelte';
 import { tokenStore } from './tokens.svelte';
 import type { CharacterItem } from './chat.svelte';
 export type { CharacterItem };
-import type { CharacterShard, CharactersIndex, ShardChatSession } from '../types/contracts';
+import type { CharacterShard, CharactersIndex, ShardChatSession, ShardChatMessage } from '../types/contracts';
+function clearShardMessageAudio(msg: ShardChatMessage): void {
+  delete (msg as any).tts_audio;
+  if (msg.extra) delete msg.extra.tts_audio;
+}
+
+function shardMessageAudioMatches(msg: ShardChatMessage, expected: string[]): boolean {
+  const recorded = [(msg as any).tts_audio, msg.extra?.tts_audio].filter((v) => v != null);
+  return recorded.length ? recorded.every((v) =>
+    Array.isArray(v) && v.length === expected.length && v.every((path, i) => path === expected[i])
+  ) : expected.length === 0;
+}
+
 const SHARDS_MIRROR_KEY = 'sow_shards_v3';
 interface ShardsMirror {
   index: CharactersIndex;
@@ -43,12 +57,35 @@ function readMirror(): ShardsMirror {
     return empty;
   }
 }
-function writeMirror(mirror: ShardsMirror): void {
-  if (typeof localStorage === 'undefined') return;
+/** A whole-mirror transaction must never replace unreadable storage with
+ * an empty fallback. Only a genuinely absent key can initialize a mirror. */
+function readMirrorForVoiceWrite(): ShardsMirror | null {
+  const record = (value: unknown): value is Record<string, unknown> =>
+    !!value && typeof value === 'object' && !Array.isArray(value);
+  try {
+    if (typeof localStorage === 'undefined') return null;
+    const raw = localStorage.getItem(SHARDS_MIRROR_KEY);
+    if (raw === null) return { index: { version: 2, character_list: {} }, shards: {} };
+    const parsed: unknown = JSON.parse(raw);
+    if (!record(parsed) || !record(parsed.index) || !Number.isInteger(parsed.index.version) ||
+        !record(parsed.index.character_list) || !record(parsed.shards)) return null;
+    if (!Object.values(parsed.index.character_list).every(entry => record(entry) && typeof entry.__shard__ === 'string') ||
+        !Object.values(parsed.shards).every(record)) return null;
+    // Preserve existing index entries, unrelated shards and other fields.
+    return parsed as unknown as ShardsMirror;
+  } catch (err) {
+    console.warn('[CharactersStore] Failed to read browser mirror for voice settings:', err);
+    return null;
+  }
+}
+function writeMirror(mirror: ShardsMirror): boolean {
+  if (typeof localStorage === 'undefined') return false;
   try {
     localStorage.setItem(SHARDS_MIRROR_KEY, JSON.stringify(mirror));
+    return true;
   } catch (err) {
     console.warn('[CharactersStore] Failed to persist browser mirror:', err);
+    return false;
   }
 }
 export function getMirrorShard(name: string): CharacterShard | null {
@@ -174,6 +211,8 @@ class CharactersStore {
       custom_api_key: shard?.custom_api_key,
       custom_model: shard?.custom_model,
       custom_voice: shard?.custom_voice,
+      custom_dual_voice_enabled: shard?.custom_dual_voice_enabled,
+      custom_narrator_voice: shard?.custom_narrator_voice,
       custom_response_format: (shard as any)?.custom_response_format,
       custom_speed: (shard as any)?.custom_speed,
       custom_instructions: (shard as any)?.custom_instructions,
@@ -809,6 +848,83 @@ class CharactersStore {
     });
   }
 
+  async persistVoiceSettings(charName: string, fields: Record<string, unknown>, invalidateCache: boolean): Promise<boolean> {
+    // Serialize against audio attachment and all full-shard writes. Never
+    // choose the selected character again after awaiting native storage.
+    return this.enqueueWrite(async () => {
+      const active = this.resolveShardName() === charName ? this.activeShard : null;
+      const native = isTauri();
+      const mirror = native ? null : readMirrorForVoiceWrite();
+      if (!native && !mirror) return false;
+      const shard = active ?? (mirror ? (Object.hasOwn(mirror.shards, charName) ? mirror.shards[charName] : null) : await getCharacterShard(charName));
+      if (!shard) return false;
+      const clearAudio = (target: CharacterShard) => {
+        for (const chat of Object.values(target.chats || {})) {
+          for (const message of Object.values(chat.chat_content || {})) clearShardMessageAudio(message);
+        }
+      };
+      // Save a detached snapshot before mutating the live mirror; a failed
+      // write must not leave the UI claiming the persistent audio was cleared.
+      const next = { ...shard, ...fields };
+      if (invalidateCache) {
+        next.chats = Object.fromEntries(Object.entries(shard.chats || {}).map(([id, chat]) => [id, {
+          ...chat, chat_content: Object.fromEntries(Object.entries(chat.chat_content || {}).map(([messageId, message]) => [messageId, {
+            ...message, extra: message.extra ? { ...message.extra } : undefined,
+          }])),
+        }]));
+        clearAudio(next);
+      }
+      if (mirror) {
+        mirror.shards = { ...mirror.shards, [charName]: next };
+        if (!Object.hasOwn(mirror.index.character_list, charName)) {
+          mirror.index.character_list = { ...mirror.index.character_list, [charName]: {
+            __shard__: `mirror:${charName}`, character_avatar: next.character_avatar,
+          } };
+        }
+        if (!writeMirror(mirror)) return false;
+      } else await saveCharacterShard(charName, next);
+      if (this.activeShard && this.resolveShardName() === charName) {
+        Object.assign(this.activeShard, fields);
+        if (invalidateCache) clearAudio(this.activeShard);
+      }
+      this.refreshMeta(charName, next);
+      if (invalidateCache && !mirror) {
+        // Existing explicit character-cache cleanup, only after the native
+        // references have been cleared and without racing queued attachments.
+        try { await ttsDeleteCharacterAudio(charName); }
+        catch (err) { console.warn('[VoiceModal] TTS cache cleanup failed:', err); }
+      }
+      return true;
+    });
+  }
+
+  async attachLiveMessageAudioIfCurrent(
+    charName: string, chatId: string, messageId: string,
+    expectedVariant: string, expectedText: string, expectedAudio: string[], audioPath: string,
+  ): Promise<boolean> {
+    // Serialize with full-shard writes and mirror accepted recordings.
+    return this.enqueueWrite(async () => {
+      const shard = this.activeShard;
+      const target = shard?.chats?.[chatId]?.chat_content?.[messageId];
+      const matchesContent = (message: typeof target) => !!message &&
+        this.resolveShardName() === charName &&
+        message.current_variant_id === expectedVariant &&
+        message.variants.find((v) => v.variant_id === expectedVariant)?.text === expectedText;
+      if (!target || !matchesContent(target) || shard?.current_chat !== chatId ||
+        !shardMessageAudioMatches(target, expectedAudio)) return false;
+      if (!await setMessageAudioIfCurrent(charName, chatId, messageId, expectedVariant, expectedText, expectedAudio, audioPath)) return false;
+      // Selection can reload the same character while the native CAS is in
+      // flight. Reconcile only the matching origin in the current snapshot.
+      const current = this.activeShard?.chats?.[chatId]?.chat_content?.[messageId];
+      if (!current || !matchesContent(current)) return false;
+      if (shardMessageAudioMatches(current, [audioPath])) return true;
+      if (!shardMessageAudioMatches(current, expectedAudio)) return false;
+      clearShardMessageAudio(current);
+      (current as any).tts_audio = [audioPath];
+      return true;
+    });
+  }
+
   async reloadActiveShard(targetName?: string): Promise<CharacterShard | null> {
     try {
       await this.writeQueue;
@@ -895,6 +1011,7 @@ class CharactersStore {
     const total = targetMsg.variants.length;
     const newIdx = (validCurIdx + direction + total) % total;
 
+    clearShardMessageAudio(targetMsg);
     targetMsg.current_variant_id = targetMsg.variants[newIdx].variant_id;
     targetMsg.thought = targetMsg.variants[newIdx].thought;
     this.invalidateSummaryForMessage(chat, targetMsg.sequence_number);
@@ -925,6 +1042,7 @@ class CharactersStore {
       }
       activeVariant.text = newText;
     }
+    clearShardMessageAudio(targetMsg);
     if (newEmotion) {
       targetMsg.emotion = newEmotion;
       chat.current_emotion = newEmotion;
@@ -1044,6 +1162,7 @@ class CharactersStore {
       thought: newThought,
       created_at: new Date().toISOString(),
     });
+    clearShardMessageAudio(targetMsg);
     targetMsg.current_variant_id = newVariantId;
     targetMsg.thought = newThought;
     this.invalidateSummaryForMessage(chat, targetMsg.sequence_number);

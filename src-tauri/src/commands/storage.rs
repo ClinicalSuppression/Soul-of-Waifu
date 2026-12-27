@@ -300,6 +300,21 @@ pub async fn set_message_extra(
     res
 }
 #[tauri::command]
+pub async fn set_message_audio_if_current(
+    char_name: String,
+    chat_id: String,
+    message_id: String,
+    expected_variant: String,
+    expected_text: String,
+    expected_audio: Vec<String>,
+    audio_path: String,
+) -> Result<bool, String> {
+    StorageService::set_message_audio_if_current(
+        &char_name, &chat_id, &message_id, &expected_variant, &expected_text,
+        &expected_audio, audio_path,
+    )
+}
+#[tauri::command]
 pub async fn backfill_message_timestamps(
     char_name: String,
     chat_id: Option<String>,

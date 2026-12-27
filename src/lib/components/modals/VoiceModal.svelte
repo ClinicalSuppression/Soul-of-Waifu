@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { customDialogueVoice, dualVoiceValidation, dualVoiceCacheChanged } from '../../utils/tts-dual-voice';
   import { onDestroy } from 'svelte';
   import { dialogStore } from '../../stores/dialog.svelte';
   import { chatStore } from '../../stores/chat.svelte';
@@ -49,9 +50,6 @@
     ttsDeletePack,
     ttsEspeakStatus,
     ttsDownloadEspeakData,
-    ttsDeleteCharacterAudio,
-    getCharacterShard,
-    saveCharacterShard,
     isTauri,
     type TtsLocalPack,
   } from '../../ipc';
@@ -167,6 +165,8 @@
   let customApiKey = $state('');
   let customModel = $state('tts-1');
   let customVoice = $state('alloy');
+  let customDualVoice = $state(false);
+  let customNarratorVoice = $state('');
   let customFormat = $state('wav');
   let customSpeed = $state(1.0);
   let customInstructions = $state('');
@@ -294,7 +294,9 @@
       customBaseUrl = charData.custom_base_url || '';
       customApiKey = charData.custom_api_key || '';
       customModel = charData.custom_model || 'tts-1';
-      customVoice = charData.custom_voice || 'alloy';
+      customDualVoice = charData.custom_dual_voice_enabled === true;
+      customVoice = customDialogueVoice(charData, customDualVoice);
+      customNarratorVoice = charData.custom_narrator_voice || '';
       customFormat = charData.custom_response_format || 'wav';
       customSpeed = Number(charData.custom_speed ?? 1.0);
       if (!Number.isFinite(customSpeed)) customSpeed = 1.0;
@@ -518,39 +520,25 @@
   }
   async function persistVoiceFields(name: string, charId: string, fields: Record<string, unknown>, invalidateCache = false) {
     try {
-      if (charactersStore.activeShard) {
-        const activeName = (charactersStore.activeShard as any)?.character_name || charactersStore.activeCharacterId;
-        if (!activeName || activeName === name || charactersStore.activeCharacterId === charId || charactersStore.activeCharacterId === name) {
-          Object.assign(charactersStore.activeShard, fields);
-          await charactersStore.saveActiveShard();
-        }
-      }
-      if (isTauri()) {
-        const shard = await getCharacterShard(name || charId);
-        if (shard) {
-          Object.assign(shard, fields);
-          await saveCharacterShard(name || charId, shard);
-        }
-      }
-      if (charId) {
-        chatStore.updateCharacter(charId, fields);
-      }
-      if (invalidateCache) {
-        for (const m of chatStore.messages) {
+      const targetName = name || charId;
+      if (!targetName) return false;
+      const isTargetActive = () => chatStore.activeCharacter?.name === targetName || (!!charId && chatStore.activeCharacter?.id === charId);
+      const native = isTauri();
+      if (native && invalidateCache && isTargetActive()) await ttsStore.stop();
+      if (!await charactersStore.persistVoiceSettings(targetName, fields, invalidateCache)) return false;
+      if (charId) chatStore.updateCharacter(charId, fields);
+      if (invalidateCache && isTargetActive()) {
+        // Browser persistence can fail (quota or unavailable storage). Only
+        // cancel playback and clear displayed audio after the write succeeds.
+        if (!native) await ttsStore.stop();
+        if (isTargetActive()) for (const m of chatStore.messages) {
           if (m.tts_audio) m.tts_audio = [];
         }
       }
-      const targetName = name || charId;
-      if (targetName && invalidateCache) {
-        void ttsDeleteCharacterAudio(targetName).catch((err) =>
-          console.warn('[VoiceModal] TTS cache cleanup failed:', err),
-        );
-      }
-      if (targetName && charactersStore.activeShard) {
-        (charactersStore as any).refreshMeta?.(targetName, charactersStore.activeShard);
-      }
+      return true;
     } catch (err) {
       console.warn('[VoiceModal] voice persist failed:', err);
+      return false;
     }
   }
   let isPreviewing = $state(false);
@@ -561,16 +549,19 @@
       return;
     }
     const sampleChar = collectFields();
+    if (!validateDualVoiceDraft(sampleChar)) return;
     const isRu = (activeEngine === 'Piper' && ['irina', 'denis', 'dmitri', 'ruslan'].includes(piperVoice.toLowerCase())) ||
       (activeEngine === 'Edge-TTS' && edgeLanguage === 'Russian') ||
       (activeEngine === 'Supertonic' && superLang === 'ru') ||
       (activeEngine === 'AllTalk-Server' && alltalkLang === 'ru');
-    const sampleText = activeEngine === 'Pocket TTS' ? 'Hello! It is good to hear your voice today.' : t.previewSample;
+    const sampleText = activeEngine === 'Custom' && customDualVoice
+      ? t.engines.custom.dualVoicePreview
+      : activeEngine === 'Pocket TTS' ? 'Hello! It is good to hear your voice today.' : t.previewSample;
     isPreviewing = true;
     try {
       await ttsStore.speakMessage(charData?.name || 'preview', `preview_${Date.now()}`, sampleText, {
         volume: sampleChar.tts_volume,
-        speak: buildSpeakParams(sampleChar),
+        speak: buildSpeakParams(sampleChar, { allowDualVoice: true }),
         persist: false,
       });
     } catch (e) {
@@ -598,6 +589,8 @@
       custom_api_key: customApiKey,
       custom_model: customModel,
       custom_voice: customVoice,
+      custom_dual_voice_enabled: customDualVoice,
+      custom_narrator_voice: customNarratorVoice.trim(),
       custom_response_format: customFormat,
       custom_speed: Number(customSpeed) || 1.0,
       custom_instructions: customInstructions,
@@ -613,53 +606,87 @@
       tts_volume: Math.min(100, Math.max(0, Number(ttsVolume) || 0)),
     };
   }
-  function writeMirrors(fields: Record<string, unknown>) {
-    if (!charData) return;
+  async function writeMirrors(fields: Record<string, unknown>): Promise<boolean> {
+    const target = charData;
+    if (!target) return false;
     const voiceKeys = [
       'rvc_enabled', 'rvc_strict', 'rvc_file', 'rvc_f0up_key', 'rvc_index_rate', 'rvc_protect',
       'current_text_to_speech', 'voice_type', 'fish_model', 'fish_speed', 'supertonic_lang', 'supertonic_sid', 'supertonic_speed',
       'custom_base_url', 'custom_api_key', 'custom_model', 'custom_voice', 'custom_response_format',
-      'custom_speed', 'custom_instructions', 'alltalk_server_url', 'alltalk_voice', 'alltalk_lang',
+      'custom_speed', 'custom_instructions',
+      'alltalk_server_url', 'alltalk_voice', 'alltalk_lang',
     ];
-    const voiceChanged = voiceKeys.some(
-      (key) => String((charData as any)?.[key] ?? '') !== String((fields as any)?.[key] ?? ''),
+    const voiceChanged = dualVoiceCacheChanged(target, fields) || voiceKeys.some(
+      (key) => String((target as any)?.[key] ?? '') !== String((fields as any)?.[key] ?? ''),
     );
-    chatStore.updateCharacter(charData.id, fields);
+    if (!await persistVoiceFields(target.name, target.id, fields, voiceChanged)) return false;
     try {
-      Object.assign(charData, fields);
+      Object.assign(target, fields);
     } catch {}
     try {
       const lib = charactersStore.characters.find(
-        (c) => c.id === charData.id || c.name === charData.name,
+        (c) => c.id === target.id || c.name === target.name,
       );
-      if (lib && lib !== charData) Object.assign(lib, fields);
+      if (lib && lib !== target) Object.assign(lib, fields);
     } catch {}
-    void persistVoiceFields(charData.name, charData.id, fields, voiceChanged);
+    return true;
   }
-  function saveSettings() {
-    if (!charData?.id || showModels) return;
+  function validateDualVoiceDraft(fields: ReturnType<typeof collectFields>): boolean {
+    if (activeEngine !== 'Custom') return true;
+    const issue = dualVoiceValidation(fields);
+    if (!issue) return true;
+    sow_toast(issue === 'rvc' ? t.engines.custom.dualVoiceRvc : t.engines.custom.dualVoiceInvalid, t.toasts.ttsSettingsTitle, 'warning');
+    return false;
+  }
+  let savingVoice = $state(false);
+  async function saveSettings() {
+    const target = charData;
+    const modal = dialogStore.activeModal;
+    if (!target?.id || showModels || savingVoice) return;
     const fields = collectFields();
-    writeMirrors(fields);
-    sow_toast(
-      t.toasts.voiceSaved.replace('{name}', charData.name),
-      t.toasts.ttsSettingsTitle,
-      'success'
-    );
-    dialogStore.closeModal();
+    if (!validateDualVoiceDraft(fields)) return;
+    savingVoice = true;
+    try {
+      if (!await writeMirrors(fields)) {
+        sow_toast(t.toasts.voiceSaveFailed, t.toasts.ttsSettingsTitle, 'warning');
+        return;
+      }
+      sow_toast(t.toasts.voiceSaved.replace('{name}', target.name), t.toasts.ttsSettingsTitle, 'success');
+      if (dialogStore.activeModal === modal && modal.type === 'voice' && charData?.id === target.id) dialogStore.closeModal();
+    } finally { savingVoice = false; }
   }
-  function close() {
-    clearClip();
-    if (charData?.id && !showModels) {
+  async function close() {
+    // A save in progress owns this dialog. Another close or Save must not
+    // dismiss a pending draft or start a second persistence transaction.
+    if (savingVoice) return;
+    const target = charData;
+    const modal = dialogStore.activeModal;
+    if (target?.id && !showModels) {
+      savingVoice = true;
       try {
-        writeMirrors(collectFields());
+        const fields = collectFields();
+        if (validateDualVoiceDraft(fields)) {
+          if (!await writeMirrors(fields)) {
+            sow_toast(t.toasts.voiceSaveFailed, t.toasts.ttsSettingsTitle, 'warning');
+            return;
+          }
+          if (dialogStore.activeModal !== modal || modal.type !== 'voice' || charData?.id !== target.id) return;
+        }
+        // Invalid drafts still close without saving, as before.
       } catch (err) {
         console.warn('[VoiceModal] silent persist on close failed:', err);
-      }
+        sow_toast(t.toasts.voiceSaveFailed, t.toasts.ttsSettingsTitle, 'warning');
+        return;
+      } finally { savingVoice = false; }
     }
+    clearClip();
     dialogStore.closeModal();
   }
+  function cancel() {
+    if (!savingVoice) dialogStore.closeModal();
+  }
   function handleKeydown(e: KeyboardEvent) {
-    if (e.key === 'Escape') close();
+    if (isOpen && e.key === 'Escape') close();
   }
 </script>
 <svelte:window onkeydown={handleKeydown} />
@@ -671,9 +698,11 @@
     onkeydown={(e) => { if (e.key === 'Escape') close(); }}
     role="dialog"
     aria-modal="true"
+    aria-busy={savingVoice}
     tabindex="-1"
   >
     <div
+      inert={savingVoice}
       transition:scale={{ start: 0.95, duration: 220, easing: cubicOut }}
       class="w-[840px] max-w-[95vw] h-[640px] max-h-[92vh] rounded-2xl overflow-hidden bg-[#0c0c10]/95 border border-white/10 shadow-[0_25px_70px_rgba(0,0,0,0.85)] flex flex-col md:flex-row select-none"
     >
@@ -1047,6 +1076,20 @@
                   />
                 </div>
               </div>
+              <div class="rounded-xl border border-white/10 p-3 space-y-2">
+                <label for="custom-dual-voice" class="flex items-center gap-2 text-sm text-white/80">
+                  <input id="custom-dual-voice" type="checkbox" bind:checked={customDualVoice} class="accent-[var(--accent)]" />
+                  {t.engines.custom.dualVoiceLabel}
+                </label>
+                {#if customDualVoice}
+                  <label for="custom-narrator-voice" class="block font-bold text-white/60 uppercase tracking-wider text-[10px]">
+                    {t.engines.custom.narratorVoiceLabel}
+                  </label>
+                  <input id="custom-narrator-voice" type="text" bind:value={customNarratorVoice} maxlength="256"
+                    class="w-full h-10 px-3 rounded-xl bg-black/40 border border-white/15 text-white outline-none focus:border-[var(--accent)]" />
+                  <p class="text-white/60 text-[11px] leading-relaxed">{t.engines.custom.dualVoiceHint}</p>
+                {/if}
+              </div>
               <div>
                 <label for="custom-key" class="block font-bold text-white/60 uppercase tracking-wider mb-1.5 text-[10px]">
                   {t.engines.custom.apiKeyLabel}
@@ -1203,7 +1246,7 @@
           <div class="flex items-center gap-3">
             <button
               type="button"
-              onclick={() => dialogStore.closeModal()}
+              onclick={cancel}
               class="h-10 px-4 rounded-xl bg-white/5 hover:bg-white/10 font-bold text-white/70 transition-colors cursor-pointer text-xs"
             >
               {t.cancel}

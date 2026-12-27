@@ -100,6 +100,7 @@ export function resolveChatProvider(
 export interface StreamCallbacks {
   onUsage?: (usage: { output: number; speed: number; server: boolean }) => void;
   onText: (delta: string, full: string) => void;
+  onRoundStart?: () => void;
   onThought?: (delta: string, full: string) => void;
   signal?: AbortSignal;
   sessionId?: string;
@@ -767,7 +768,7 @@ export async function fetchOpenAiSse(
   endpoint: string, headers: Record<string, string>, payload: Record<string, unknown>,
   cb: StreamCallbacks,
   timeouts?: { ttfbMs?: number; idleMs?: number; method?: string },
-): Promise<{ text: string; thought: string; toolCalls?: CollectedToolCall[] }> {
+): Promise<{ text: string; thought: string; toolCalls?: CollectedToolCall[]; strippedToolMarkup?: boolean }> {
   if (timeouts?.method === 'Local LLM' && Array.isArray(payload.messages) && payload.messages.some(hasImagePart)) {
     await verifyLocalVision(endpoint, cb.signal);
   }
@@ -980,12 +981,13 @@ export async function fetchOpenAiSse(
     const usage = meter.finish(localTimings);
     if (usage) cb.onUsage?.(usage);
     flushThinkStream(inThink, cb, state);
+    const beforeToolStrip = state.speech;
     let toolCalls = toolCollector.finish();
     if (toolCalls.length === 0) {
       const rawCombined = state.speech;
       const textCalls = parseToolCalls(rawCombined);
       if (textCalls.length > 0) {
-        toolCalls = textCalls.map((c, i) => ({
+        toolCalls = textCalls.filter((c) => !c.parseError).map((c, i) => ({
           id: c.id || `call_${i}`,
           name: c.name,
           args_json: JSON.stringify(c.args || {}),
@@ -997,6 +999,7 @@ export async function fetchOpenAiSse(
     return {
       text: state.speech,
       thought: state.thought,
+      ...(state.speech !== beforeToolStrip ? { strippedToolMarkup: true } : {}),
       ...(toolCalls.length ? { toolCalls } : {}),
     };
   } catch (err: any) {
@@ -1264,7 +1267,7 @@ export async function fetchAnthropicSse(
   endpoint: string, headers: Record<string, string>, payload: Record<string, unknown>,
   cb: StreamCallbacks,
   timeouts?: { ttfbMs?: number; idleMs?: number; method?: string },
-): Promise<{ text: string; thought: string; toolCalls?: CollectedToolCall[] }> {
+): Promise<{ text: string; thought: string; toolCalls?: CollectedToolCall[]; strippedToolMarkup?: boolean }> {
   const dflt = sseTimeoutsFor(typeof timeouts?.method === 'string' ? timeouts.method : 'Anthropic');
   const ttfbMs = timeouts?.ttfbMs ?? dflt.ttfbMs;
   const idleMs = timeouts?.idleMs ?? dflt.idleMs;
@@ -1349,6 +1352,7 @@ export async function fetchAnthropicSse(
     flushThinkStream(inThink, cb, state);
     const usage = meter.finish();
     if (usage) cb.onUsage?.(usage);
+    const beforeToolStrip = state.speech;
     let toolCalls = toolSlots
       .filter((s) => s.name)
       .map((s, i) => ({
@@ -1360,7 +1364,7 @@ export async function fetchAnthropicSse(
     if (toolCalls.length === 0 && state.speech) {
       const textCalls = parseToolCalls(state.speech);
       if (textCalls.length > 0) {
-        toolCalls = textCalls.map((c, i) => ({
+        toolCalls = textCalls.filter((c) => !c.parseError).map((c, i) => ({
           id: c.id || `call_${i}`,
           name: c.name,
           args_json: JSON.stringify(c.args || {}),
@@ -1372,6 +1376,7 @@ export async function fetchAnthropicSse(
     return {
       text: state.speech,
       thought: state.thought,
+      ...(state.speech !== beforeToolStrip ? { strippedToolMarkup: true } : {}),
       ...(toolCalls.length ? { toolCalls } : {}),
     };
   } catch (err: any) {
@@ -1800,6 +1805,7 @@ export interface ToolExecutionRecord {
 }
 
 export interface ToolLoopEvents {
+  onRoundStart?: () => void;
   onText?: (delta: string, full: string) => void;
   onThought?: (delta: string, full: string) => void;
   onToolCall?: (call: { id: string; name: string; args: unknown }) => void;
@@ -1902,6 +1908,8 @@ export async function runToolLoop(
     if (signal?.aborted) throw new Error('ABORTED');
     iterations = iter;
     roundEmitted = false;
+    roundText = '';
+    if(iter>1) onEvent?.onRoundStart?.();
 
     const roundCb: StreamCallbacks = {
       sessionId: onEvent?.sessionId,
@@ -1919,6 +1927,7 @@ export async function runToolLoop(
 
     let calls: CollectedToolCall[] = [];
     let roundOut = '';
+    let roundMarkupStripped = false;
 
     for (let attempt = 0; attempt < 4; attempt++) {
       const roundMessages = [...working];
@@ -1976,6 +1985,7 @@ export async function runToolLoop(
           (payload as any).stream = true;
           const r = await fetchAnthropicSse(resolved.endpoint, headers, payload, roundCb);
           roundOut = r.text;
+          roundMarkupStripped = r.strippedToolMarkup === true;
           finalThought = r.thought || finalThought;
           calls = r.toolCalls ?? [];
         } else {
@@ -1998,6 +2008,7 @@ export async function runToolLoop(
           }
           const r = await fetchOpenAiSse(resolved.endpoint, headers, requestSampling(payload, resolved.method, snapshot.useEndpointSamplers), roundCb, { method: resolved.method });
           roundOut = r.text;
+          roundMarkupStripped = r.strippedToolMarkup === true;
           finalThought = r.thought || finalThought;
           calls = r.toolCalls ?? [];
         }
@@ -2028,7 +2039,13 @@ export async function runToolLoop(
     if (longLoopStopped) break;
 
     if (calls.length === 0) {
-      finalText = roundOut || roundText;
+      // A provider's sanitized output is authoritative even when empty.
+      // Ordinary callbacks can still recover a missing final text value.
+      if (roundMarkupStripped && !roundOut.trim()) {
+        if (roundEmitted && roundText) emitText?.('', '');
+        throw new Error('Empty response');
+      }
+      finalText = roundMarkupStripped ? roundOut : (roundOut || roundText);
       if (finalText && !roundEmitted) emitText?.(finalText, finalText);
       break;
     }
@@ -2091,7 +2108,7 @@ export async function runToolLoop(
         ? `[Tool loop paused by the user after ${billedCalls} billed requests without a final answer. The last tool results are in context — summarise them honestly instead of guessing.]`
         : `[Tool loop stopped after ${maxIter} rounds without a final answer. The last tool results are in context — summarise them honestly instead of guessing.]`
       : '';
-    if (finalText) emitText?.(finalText, finalText);
+    if (finalText) { onEvent?.onRoundStart?.(); emitText?.(finalText, finalText); }
   }
 
   return {
@@ -2128,6 +2145,7 @@ export async function chatSendWithTools(
     snapshot,
     {
       onText: cb.onText,
+      onRoundStart: cb.onRoundStart,
       onThought: cb.onThought,
       signal: cb.signal,
       sessionId: cb.sessionId,

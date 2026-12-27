@@ -215,6 +215,7 @@ pub fn run() {
             commands::storage::append_chat_message,
             commands::storage::summarize_chat,
             commands::storage::set_message_extra,
+            commands::storage::set_message_audio_if_current,
             commands::storage::backfill_message_timestamps,
             commands::storage::set_chat_author_notes,
             commands::storage::count_tokens,

@@ -21,6 +21,7 @@ pub async fn tts_speak(
     engine: Option<String>,
     voice: Option<String>,
     extra: Option<serde_json::Value>,
+    persist_audio: Option<bool>,
 ) -> Result<TtsSpeakResult, String> {
     let engine = TtsSttService::normalize_engine(
         &engine.unwrap_or_else(|| "Edge-TTS".to_string()),
@@ -59,19 +60,15 @@ pub async fn tts_speak(
         }
     };
     let mid = message_id.unwrap_or_else(|| "preview".to_string());
-    let out = TtsSttService::resolve_message_audio_path(&character_name, &mid);
-    if let Some(parent) = out.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("TTS_MKDIR: {}", e))?;
-    }
-    let target_path = out.clone();
+    let persisted_mixed = engine == "Custom" && extra["dual_voice_enabled"] == true && persist_audio.unwrap_or(true);
+    let target_mid = mid.clone();
     let sample_rate = if rate > 0 { rate as u32 } else { 22050 };
-    tokio::task::spawn_blocking(move || {
-        write_wav_pcm16(&target_path, &samples, sample_rate)
+    let out = tokio::task::spawn_blocking(move || {
+        write_full_message_audio(&character_name, &target_mid, persisted_mixed, &samples, sample_rate)
     })
     .await
-    .map_err(|e| format!("TTS_WRITE_TASK: {}", e))?
-    .map_err(|e| format!("TTS_WRITE_FAILED: {}", e))?;
-    if mid.starts_with("preview_") {
+    .map_err(|e| format!("TTS_WRITE_TASK: {}", e))??;
+    if !persisted_mixed && mid.starts_with("preview_") {
         if let Some(parent) = out.parent() {
             prune_preview_files(parent);
         }
@@ -87,14 +84,14 @@ pub async fn tts_speak(
         audio_path: Some(abs),
     })
 }
-fn chunk_part_path(character_name: &str, message_id: &str, chunk_index: u32) -> std::path::PathBuf {
-    let base = TtsSttService::resolve_message_audio_path(character_name, message_id);
+fn chunk_part_path(character_name: &str, message_id: &str, chunk_index: u32, generation: Option<&str>) -> Result<std::path::PathBuf, String> {
+    let base = TtsSttService::resolve_generation_audio_path(character_name, message_id, generation)?;
     let stem = base
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("preview");
     let name = format!("{}_s{:03}.wav", stem, chunk_index.min(9999));
-    base.with_file_name(name)
+    Ok(base.with_file_name(name))
 }
 fn read_wav_pcm16_mono(path: &std::path::Path) -> Result<(Vec<f32>, i32), String> {
     let bytes = std::fs::read(path).map_err(|e| format!("TTS_READ: {}", e))?;
@@ -151,6 +148,7 @@ pub async fn tts_speak_chunk(
     character_name: String,
     message_id: Option<String>,
     chunk_index: Option<u32>,
+    generation: Option<String>,
     engine: Option<String>,
     voice: Option<String>,
     extra: Option<serde_json::Value>,
@@ -196,7 +194,7 @@ pub async fn tts_speak_chunk(
             return Ok(TtsSpeakResult{success:true,message:"PCM".into(),audio_path:None});
         }
     }
-    let target_path = chunk_part_path(&character_name, &mid, idx);
+    let target_path = chunk_part_path(&character_name, &mid, idx, generation.as_deref())?;
     if let Some(parent) = target_path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("TTS_MKDIR: {}", e))?;
     }
@@ -218,8 +216,9 @@ pub async fn tts_concat_chunks(
     message_id: String,
     count: u32,
     pause_ms: Option<u64>,
+    generation: Option<String>,
 ) -> Result<TtsSpeakResult, String> {
-    let mid = message_id.trim().to_string();
+    let mid = if generation.is_some() { message_id } else { message_id.trim().to_string() };
     if mid.is_empty() {
         return Err("TTS_NO_CHUNKS".to_string());
     }
@@ -231,7 +230,7 @@ pub async fn tts_concat_chunks(
     let mut top_rate = 0i32;
     let mut found_paths: Vec<std::path::PathBuf> = Vec::new();
     for i in 0..total {
-        let p = chunk_part_path(&character_name, &mid, i as u32);
+        let p = chunk_part_path(&character_name, &mid, i as u32, generation.as_deref())?;
         if !p.is_file() {
             continue;
         }
@@ -258,7 +257,7 @@ pub async fn tts_concat_chunks(
     let pause = pause_ms.unwrap_or(120).min(2000);
     let (samples, rate) =
         tts_engine::concat_samples(norm, pause).ok_or_else(|| "TTS_EMPTY: concat produced no audio.".to_string())?;
-    let target = TtsSttService::resolve_message_audio_path(&character_name, &mid);
+    let target = TtsSttService::resolve_generation_audio_path(&character_name, &mid, generation.as_deref())?;
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("TTS_MKDIR: {}", e))?;
     }
@@ -279,9 +278,100 @@ pub async fn tts_concat_chunks(
         audio_path: Some(abs),
     })
 }
-pub fn write_wav_pcm16(path: &std::path::Path, samples: &[f32], sample_rate: u32) -> std::io::Result<()> {
+fn write_full_message_audio(character_name: &str, mid: &str, persisted_mixed: bool, samples: &[f32], sample_rate: u32) -> Result<std::path::PathBuf, String> {
+    write_full_message_audio_with(character_name, mid, persisted_mixed, samples, sample_rate, write_wav_pcm16_file)
+}
+fn write_full_message_audio_with(
+    character_name: &str, mid: &str, persisted_mixed: bool, samples: &[f32], sample_rate: u32,
+    write_mixed: impl FnOnce(std::fs::File, &[f32], u32) -> std::io::Result<()>,
+) -> Result<std::path::PathBuf, String> {
+    // Only persistent mixed full-message synthesis needs a private generation
+    // path. Ordinary speech and ephemeral call/preview paths remain unchanged.
+    if persisted_mixed {
+        for _ in 0..8 {
+            let generation = uuid::Uuid::new_v4().simple().to_string();
+            let out = TtsSttService::resolve_generation_audio_path(character_name, mid, Some(&generation[..10]))?;
+            if let Some(parent) = out.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| format!("TTS_MKDIR: {}", e))?;
+            }
+            match std::fs::File::options().write(true).create_new(true).open(&out) {
+                Ok(file) => {
+                    // Never truncate a sibling recording, even if a random
+                    // generation token collides with an existing filename.
+                    if let Err(e) = write_mixed(file, samples, sample_rate) {
+                        // create_new gave this attempt exclusive ownership of
+                        // the path; the writer has dropped its file handle.
+                        let _ = std::fs::remove_file(&out);
+                        return Err(format!("TTS_WRITE_FAILED: {}", e));
+                    }
+                    return Ok(out);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("TTS_WRITE_FAILED: {}", e)),
+            }
+        }
+        return Err("TTS_GENERATION_COLLISION".to_string());
+    }
+    let out = TtsSttService::resolve_message_audio_path(character_name, mid);
+    if let Some(parent) = out.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("TTS_MKDIR: {}", e))?;
+    }
+    write_wav_pcm16(&out, samples, sample_rate).map_err(|e| format!("TTS_WRITE_FAILED: {}", e))?;
+    Ok(out)
+}
+#[cfg(test)]
+mod full_message_audio_write_tests {
+    use super::*;
     use std::io::Write;
-    let mut file = std::fs::File::create(path)?;
+
+    #[test]
+    fn failed_owned_mixed_write_removes_only_the_new_partial_file() {
+        const ROOT_ENV: &str = "SOW_FAILED_MIXED_WRITE_TEST_ROOT";
+        let root = match std::env::var_os(ROOT_ENV) {
+            Some(root) => std::path::PathBuf::from(root),
+            None => {
+                let parent = std::env::temp_dir();
+                let root = parent.join(format!("sow-failed-mixed-write-{}", uuid::Uuid::new_v4()));
+                std::fs::create_dir(&root).unwrap();
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "commands::tts_stt::full_message_audio_write_tests::failed_owned_mixed_write_removes_only_the_new_partial_file", "--nocapture"])
+                    .env(ROOT_ENV, &root).output().unwrap();
+                if root.parent() == Some(parent.as_path()) { std::fs::remove_dir_all(&root).unwrap(); }
+                assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+                assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+                return;
+            }
+        };
+        crate::services::path_resolver::PathResolver::set_data_root_override(Some(root));
+        let samples = [0.0, 0.5, -0.5];
+        let sibling = write_full_message_audio("Fixture", "same", true, &samples, 22050).unwrap();
+        let ordinary = write_full_message_audio("Fixture", "same", false, &samples, 22050).unwrap();
+        let sibling_bytes = std::fs::read(&sibling).unwrap();
+        let ordinary_bytes = std::fs::read(&ordinary).unwrap();
+        let entries = || std::fs::read_dir(sibling.parent().unwrap()).unwrap()
+            .map(|e| e.unwrap().path()).collect::<std::collections::HashSet<_>>();
+        let before = entries();
+        for failure in ["write_all", "flush"] {
+            let error = write_full_message_audio_with("Fixture", "same", true, &samples, 22050,
+                |mut file, _, _| {
+                    file.write_all(b"RIFF partial fixture").unwrap();
+                    Err(std::io::Error::other(failure))
+                }).unwrap_err();
+            assert!(error.contains("TTS_WRITE_FAILED") && error.contains(failure));
+            assert_eq!(entries(), before, "partial {failure} left a new file");
+            assert_eq!(std::fs::read(&sibling).unwrap(), sibling_bytes);
+            assert_eq!(std::fs::read(&ordinary).unwrap(), ordinary_bytes);
+        }
+        let next = write_full_message_audio("Fixture", "same", true, &samples, 22050).unwrap();
+        assert_ne!(next, sibling);
+        assert_eq!(std::fs::read(&next).unwrap(), sibling_bytes);
+    }
+}
+pub fn write_wav_pcm16(path: &std::path::Path, samples: &[f32], sample_rate: u32) -> std::io::Result<()> {
+    write_wav_pcm16_file(std::fs::File::create(path)?, samples, sample_rate)
+}
+fn write_wav_pcm16_file(mut file: std::fs::File, samples: &[f32], sample_rate: u32) -> std::io::Result<()> {
+    use std::io::Write;
     let num_samples = samples.len() as u32;
     let num_channels = 1u16;
     let bits_per_sample = 16u16;
@@ -460,7 +550,8 @@ async fn synthesize(
             let base_url = opt_str(extra, "base_url");
             let api_key = opt_str(extra, "api_key");
             let model = opt_str(extra, "model");
-            let cv = if voice.trim().is_empty() { opt_str(extra, "voice") } else { voice.trim().to_string() };
+            let dual = extra.get("dual_voice_enabled").and_then(|v| v.as_bool()) == Some(true);
+            let cv = if !dual && voice.trim().is_empty() { opt_str(extra, "voice") } else { voice.trim().to_string() };
             crate::services::tts_cloud::synth_custom(text, &base_url, &api_key, &model, &cv, extra, chunk_ref, cancel_token).await?
         }
         "AllTalk-Server" => {
@@ -627,27 +718,34 @@ pub fn tts_delete_character_audio(character_name: String) -> Result<(), String> 
     std::fs::remove_dir_all(&dir).map_err(|e| format!("TTS_CACHE_DELETE: {}", e))
 }
 #[tauri::command]
-pub fn tts_delete_message_audio(character_name: String, message_id: String) -> Result<(), String> {
-    let base = TtsSttService::resolve_message_audio_path(&character_name, &message_id);
-    if base.is_file() {
-        let _ = std::fs::remove_file(&base);
-    }
-    let stem = base
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("preview");
-    if let Some(parent) = base.parent() {
-        if let Ok(entries) = std::fs::read_dir(parent) {
-            for entry in entries.flatten() {
-                let name = entry.file_name();
-                let name = name.to_string_lossy();
-                if name.starts_with(stem) && name.ends_with(".wav") {
-                    let _ = std::fs::remove_file(entry.path());
+pub fn tts_delete_message_audio(character_name: String, message_id: String, generation: Option<String>, chat_id: Option<String>) -> Result<(), String> {
+    let base = TtsSttService::resolve_generation_audio_path(&character_name, &message_id, generation.as_deref())?;
+    let cleanup = |allow_mixed: bool, protected: &std::collections::HashSet<String>| -> Result<(), String> {
+        if protected.iter().any(|key| TtsSttService::is_short_audio_cache_key(key)) { return Ok(()); }
+        if let Some(parent) = base.parent() {
+            if let Ok(entries) = std::fs::read_dir(parent) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    let name = name.to_string_lossy();
+                    let matches = match generation.as_deref() {
+                        Some(token) => TtsSttService::matches_generation_audio_file(&message_id, token, &name),
+                        None if allow_mixed => TtsSttService::matches_message_audio_file(&message_id, &name),
+                        None => TtsSttService::matches_legacy_message_audio_file(&message_id, &name),
+                    };
+                    if matches && !TtsSttService::audio_cache_key(&name).is_some_and(|key| protected.contains(&key)) {
+                        let _ = std::fs::remove_file(entry.path());
+                    }
                 }
             }
         }
+        Ok(())
+    };
+    if generation.is_some() { cleanup(true, &std::collections::HashSet::new()) }
+    else {
+        crate::services::storage::StorageService::with_message_audio_cleanup(
+            &character_name, &message_id, chat_id.as_deref(), cleanup,
+        )
     }
-    Ok(())
 }
 #[tauri::command]
 pub fn tts_replay_message(

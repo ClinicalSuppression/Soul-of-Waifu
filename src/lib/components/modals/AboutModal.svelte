@@ -27,7 +27,7 @@
     dialogStore.closeModal();
   }
   function handleKeydown(e: KeyboardEvent) {
-    if (e.key === 'Escape') {
+    if (isOpen && e.key === 'Escape') {
       close();
     }
   }
