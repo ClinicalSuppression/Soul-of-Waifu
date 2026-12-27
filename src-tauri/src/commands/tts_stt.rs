@@ -87,14 +87,14 @@ pub async fn tts_speak(
         audio_path: Some(abs),
     })
 }
-fn chunk_part_path(character_name: &str, message_id: &str, chunk_index: u32) -> std::path::PathBuf {
-    let base = TtsSttService::resolve_message_audio_path(character_name, message_id);
+fn chunk_part_path(character_name: &str, message_id: &str, chunk_index: u32, generation: Option<&str>) -> Result<std::path::PathBuf, String> {
+    let base = TtsSttService::resolve_generation_audio_path(character_name, message_id, generation)?;
     let stem = base
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("preview");
     let name = format!("{}_s{:03}.wav", stem, chunk_index.min(9999));
-    base.with_file_name(name)
+    Ok(base.with_file_name(name))
 }
 fn read_wav_pcm16_mono(path: &std::path::Path) -> Result<(Vec<f32>, i32), String> {
     let bytes = std::fs::read(path).map_err(|e| format!("TTS_READ: {}", e))?;
@@ -151,6 +151,7 @@ pub async fn tts_speak_chunk(
     character_name: String,
     message_id: Option<String>,
     chunk_index: Option<u32>,
+    generation: Option<String>,
     engine: Option<String>,
     voice: Option<String>,
     extra: Option<serde_json::Value>,
@@ -196,7 +197,7 @@ pub async fn tts_speak_chunk(
             return Ok(TtsSpeakResult{success:true,message:"PCM".into(),audio_path:None});
         }
     }
-    let target_path = chunk_part_path(&character_name, &mid, idx);
+    let target_path = chunk_part_path(&character_name, &mid, idx, generation.as_deref())?;
     if let Some(parent) = target_path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("TTS_MKDIR: {}", e))?;
     }
@@ -218,8 +219,9 @@ pub async fn tts_concat_chunks(
     message_id: String,
     count: u32,
     pause_ms: Option<u64>,
+    generation: Option<String>,
 ) -> Result<TtsSpeakResult, String> {
-    let mid = if message_id.starts_with("sow-mix-v1-") { message_id } else { message_id.trim().to_string() };
+    let mid = if generation.is_some() { message_id } else { message_id.trim().to_string() };
     if mid.is_empty() {
         return Err("TTS_NO_CHUNKS".to_string());
     }
@@ -231,7 +233,7 @@ pub async fn tts_concat_chunks(
     let mut top_rate = 0i32;
     let mut found_paths: Vec<std::path::PathBuf> = Vec::new();
     for i in 0..total {
-        let p = chunk_part_path(&character_name, &mid, i as u32);
+        let p = chunk_part_path(&character_name, &mid, i as u32, generation.as_deref())?;
         if !p.is_file() {
             continue;
         }
@@ -258,7 +260,7 @@ pub async fn tts_concat_chunks(
     let pause = pause_ms.unwrap_or(120).min(2000);
     let (samples, rate) =
         tts_engine::concat_samples(norm, pause).ok_or_else(|| "TTS_EMPTY: concat produced no audio.".to_string())?;
-    let target = TtsSttService::resolve_message_audio_path(&character_name, &mid);
+    let target = TtsSttService::resolve_generation_audio_path(&character_name, &mid, generation.as_deref())?;
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("TTS_MKDIR: {}", e))?;
     }
@@ -628,15 +630,19 @@ pub fn tts_delete_character_audio(character_name: String) -> Result<(), String> 
     std::fs::remove_dir_all(&dir).map_err(|e| format!("TTS_CACHE_DELETE: {}", e))
 }
 #[tauri::command]
-pub fn tts_delete_message_audio(character_name: String, message_id: String) -> Result<(), String> {
-    let base = TtsSttService::resolve_message_audio_path(&character_name, &message_id);
+pub fn tts_delete_message_audio(character_name: String, message_id: String, generation: Option<String>) -> Result<(), String> {
+    let base = TtsSttService::resolve_generation_audio_path(&character_name, &message_id, generation.as_deref())?;
     // Apply the same namespace matcher to both merged recordings and chunks.
     if let Some(parent) = base.parent() {
         if let Ok(entries) = std::fs::read_dir(parent) {
             for entry in entries.flatten() {
                 let name = entry.file_name();
                 let name = name.to_string_lossy();
-                if TtsSttService::matches_message_audio_file(&message_id, &name) {
+                let matches = match generation.as_deref() {
+                    Some(token) => TtsSttService::matches_generation_audio_file(&message_id, token, &name),
+                    None => TtsSttService::matches_message_audio_file(&message_id, &name),
+                };
+                if matches {
                     let _ = std::fs::remove_file(entry.path());
                 }
             }

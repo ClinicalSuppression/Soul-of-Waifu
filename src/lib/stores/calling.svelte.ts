@@ -1652,7 +1652,9 @@ export class CallingStore {
         const convo = [...baseMessages, { role: 'assistant', content: finalSpeech }] as any[];
         for (let round = 0; round < 2; round++) {
           if(staleVoiceTurn())return;
-          const calls: ToolCall[] = parseToolCalls(finalSpeech).slice(0, 3);
+          // The advertised voice protocol starts with bracket markup. XML-only
+          // malformed diagnostics may retry, but must never initiate execution.
+          const calls: ToolCall[] = parseToolCalls(finalSpeech, 'voice').slice(0, 3);
           if (calls.length === 0) break;
           const results: string[] = [];
           for (const toolCall of calls) {

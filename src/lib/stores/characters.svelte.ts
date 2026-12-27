@@ -832,17 +832,21 @@ class CharactersStore {
     return this.enqueueWrite(async () => {
       const shard = this.activeShard;
       const target = shard?.chats?.[chatId]?.chat_content?.[messageId];
-      const matches = () => !!target && this.activeShard === shard &&
+      const matchesContent = (message: typeof target) => !!message &&
         this.resolveShardName() === charName &&
-        shard.chats[chatId]?.chat_content?.[messageId] === target &&
-        target.current_variant_id === expectedVariant &&
-        target.variants.find((v) => v.variant_id === expectedVariant)?.text === expectedText &&
-        shardMessageAudioMatches(target, expectedAudio);
-      if (!matches() || shard?.current_chat !== chatId) return false;
+        message.current_variant_id === expectedVariant &&
+        message.variants.find((v) => v.variant_id === expectedVariant)?.text === expectedText;
+      if (!target || !matchesContent(target) || shard?.current_chat !== chatId ||
+        !shardMessageAudioMatches(target, expectedAudio)) return false;
       if (!await setMessageAudioIfCurrent(charName, chatId, messageId, expectedVariant, expectedText, expectedAudio, audioPath)) return false;
-      if (!matches() || !target) return false;
-      clearShardMessageAudio(target);
-      (target as any).tts_audio = [audioPath];
+      // Selection can reload the same character while the native CAS is in
+      // flight. Reconcile only the matching origin in the current snapshot.
+      const current = this.activeShard?.chats?.[chatId]?.chat_content?.[messageId];
+      if (!current || !matchesContent(current)) return false;
+      if (shardMessageAudioMatches(current, [audioPath])) return true;
+      if (!shardMessageAudioMatches(current, expectedAudio)) return false;
+      clearShardMessageAudio(current);
+      (current as any).tts_audio = [audioPath];
       return true;
     });
   }

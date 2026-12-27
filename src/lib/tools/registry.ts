@@ -908,37 +908,36 @@ export function isOsCategoryTool(id: string): boolean {
   return ownSpec(id)?.category === 'os';
 }
 
-function extractBalancedObject(text: string, openIndex: number): { raw: string; end: number } | null {
+function extractBalancedObject(text: string, openIndex: number, boundaries: Int32Array): { raw: string; end: number } | null {
   if (text[openIndex] !== '{') return null;
-  let depth = 0;
-  let inString = false;
-  let escaped = false;
-  for (let i = openIndex; i < text.length; i++) {
-    const ch = text[i];
-    if (inString) {
-      if (escaped) {
-        escaped = false;
-      } else if (ch === '\\') {
-        escaped = true;
-      } else if (ch === '"') {
-        inString = false;
-      }
-      continue;
-    }
-    if (ch === '"') {
-      inString = true;
-      continue;
-    }
-    if (ch === '{') depth += 1;
-    else if (ch === '}') {
-      depth -= 1;
-      if (depth === 0) {
-        return { raw: text.slice(openIndex, i + 1), end: i };
-      }
-    }
-  }
-  return null;
+  const end = boundaries[openIndex + 1];
+  return end < 0 ? null : {raw:text.slice(openIndex,end+1),end};
 }
+
+// At each position, record the first closing brace at depth one, assuming
+// the scanner begins outside a string. Matching nested objects can jump
+// directly to their already-computed boundary. This bounds repeated malformed
+// tool arguments to a single backward pass, including quote/escape handling.
+function objectBoundaries(text: string): Int32Array {
+  const ends = new Int32Array(text.length + 1);
+  ends[text.length] = -1;
+  let nextQuote = -1;
+  for (let i = text.length - 1; i >= 0; i--) {
+    const ch = text[i];
+    if (ch === '}') ends[i] = i;
+    else if (ch === '{') {
+      const nested = ends[i + 1];
+      ends[i] = nested < 0 ? -1 : ends[nested + 1];
+    } else if (ch === '"') {
+      ends[i] = nextQuote < 0 ? -1 : ends[nextQuote + 1];
+      let escaped = false;
+      for (let j = i - 1; j >= 0 && text[j] === '\\'; j--) escaped = !escaped;
+      if (!escaped) nextQuote = i;
+    } else ends[i] = ends[i + 1];
+  }
+  return ends;
+}
+
 
 const TOOL_TAG_HEAD_RE = /\[TOOL:\s*([A-Za-z0-9_.-]+)\s*/g;
 
@@ -951,7 +950,7 @@ export interface ParsedToolCall extends ToolCall {
 }
 
 
-export function parseToolCalls(text: string): ParsedToolCall[] {
+export function parseToolCalls(text: string, mode: 'text' | 'voice' = 'text'): ParsedToolCall[] {
   const out: ParsedToolCall[] = [];
   if (!text) return out;
 
@@ -1001,10 +1000,15 @@ export function parseToolCalls(text: string): ParsedToolCall[] {
   // parsed while identifying the span, including any literal delimiters.
   for (const span of protectedSpans) {
     if (span.kind === 'fenced' && span.call && span.end <= text.length) out.push(span.call);
+    else if (span.kind === 'discard-fence' && span.end <= text.length) {
+      out.push({name:'unknown',args:{},parseError:'FENCE_BAD_JSON: invalid tool fence',hasArgs:true});
+    }
   }
 
 
+  const beforeBracket = out.length;
   TOOL_TAG_HEAD_RE.lastIndex = 0;
+  let bracketBoundaries: Int32Array | undefined;
   protectedIndex = 0;
   let m: RegExpExecArray | null;
   while ((m = TOOL_TAG_HEAD_RE.exec(text)) !== null) {
@@ -1021,7 +1025,7 @@ export function parseToolCalls(text: string): ParsedToolCall[] {
     while (i < text.length && /\s/.test(text[i])) i += 1;
 
     if (text[i] === '{') {
-      const balanced = extractBalancedObject(text, i);
+      const balanced = extractBalancedObject(text, i, bracketBoundaries ??= objectBoundaries(text));
       if (!balanced) {
         out.push({ name, args: {}, parseError: 'UNTERMINATED_ARGS', hasArgs: true });
         if (out.length >= 8) break;
@@ -1055,12 +1059,18 @@ export function parseToolCalls(text: string): ParsedToolCall[] {
     }
     if (out.length >= 8) break;
   }
+  // Voice tool initiation requires an actual, successfully parsed top-level
+  // bracket call, not a marker literal in XML arguments or code. A malformed
+  // bracket call can still return its diagnostic without authorizing XML.
+  const result = mode === 'voice' && !out.slice(beforeBracket).some(call => !call.parseError)
+    ? out.filter((call, index) => index >= beforeBracket || call.parseError)
+    : out;
   if (incompleteXml) {
     // Voice calls may report the diagnostic, while text adapters must not
     // turn incomplete markup into a real tool request.
-    out.push({name:'unknown',args:{},parseError:'XML_BAD_JSON: incomplete or malformed tool call',hasArgs:true,incompleteXml:true});
+    result.push({name:'unknown',args:{},parseError:'XML_BAD_JSON: incomplete or malformed tool call',hasArgs:true,incompleteXml:true});
   }
-  return out;
+  return result;
 }
 
 
@@ -1111,6 +1121,26 @@ function inlineBacktickEnd(text: string, start: number, length: number): number 
   return null;
 }
 
+/** Recover at the next markup marker outside a malformed argument string. */
+function malformedBracketEnd(text: string, openIndex: number): number {
+  const recovery = /"|<tool_call\s*>|\[TOOL:\s*[A-Za-z0-9_.-]+\s*|`+|~{3,}/gi;
+  recovery.lastIndex = openIndex + 1;
+  let m: RegExpExecArray | null;
+  while ((m = recovery.exec(text)) !== null) {
+    if (m[0] !== '"') return m.index;
+    // A JSON string owns every delimiter inside it, even if the object or
+    // the string never closes. Resume recovery only outside that string.
+    let i = recovery.lastIndex;
+    while (i < text.length) {
+      const ch = text[i++];
+      if (ch === '\\') i++;
+      else if (ch === '"') break;
+    }
+    recovery.lastIndex = i;
+  }
+  return text.length;
+}
+
 /** Complete top-level tool markup and ordinary code own nested delimiters. */
 function completeToolMarkupSpans(text: string): ToolMarkupSpan[] {
   const spans: ToolMarkupSpan[] = [];
@@ -1119,6 +1149,7 @@ function completeToolMarkupSpans(text: string): ToolMarkupSpan[] {
   const markers = /<tool_call\s*>|\[TOOL:\s*[A-Za-z0-9_.-]+\s*|`+|~{3,}/gi;
   const fenceHead = /```(?:tool_call|json)?\s*/iy;
   const explicitToolHead = /```tool_call(?=[\s{]|$)/iy;
+  let boundaries: Int32Array | undefined;
   let m: RegExpExecArray | null;
   while ((m = markers.exec(text)) !== null) {
     if (m[0][0] === '<') {
@@ -1153,7 +1184,7 @@ function completeToolMarkupSpans(text: string): ToolMarkupSpan[] {
         fenceHead.lastIndex = m.index;
         // A tool fence closes after its balanced JSON object, never inside
         // a string and never at the opening delimiter of another block.
-        const balanced = fenceHead.exec(text) && extractBalancedObject(text, fenceHead.lastIndex);
+        const balanced = fenceHead.exec(text) && extractBalancedObject(text, fenceHead.lastIndex, boundaries ??= objectBoundaries(text));
         if (balanced) {
           let end = balanced.end + 1;
           while (end < text.length && /\s/.test(text[end])) end++;
@@ -1223,18 +1254,17 @@ function completeToolMarkupSpans(text: string): ToolMarkupSpan[] {
       continue;
     }
     if (!m[0].startsWith('[TOOL:') || text[markers.lastIndex] !== '{') continue;
-    const balanced = extractBalancedObject(text, markers.lastIndex);
-    if (!balanced) continue;
-    try {
-      const args: unknown = JSON.parse(balanced.raw);
-      if (!args || typeof args !== 'object' || Array.isArray(args)) continue;
-      let end = balanced.end + 1;
+    const balanced = extractBalancedObject(text, markers.lastIndex, boundaries ??= objectBoundaries(text));
+    // Balanced malformed JSON still owns its argument bytes. For an
+    // unbalanced object, recover only at a marker outside quoted strings.
+    let end = balanced ? balanced.end + 1 : malformedBracketEnd(text, markers.lastIndex);
+    if (balanced) {
       while (end < text.length && /\s/.test(text[end])) end++;
       if (text[end] === ']') end++;
       else end = balanced.end + 1;
-      spans.push({start: m.index, end, kind: 'bracket'});
-      markers.lastIndex = end;
-    } catch {}
+    }
+    spans.push({start: m.index, end, kind: 'bracket'});
+    markers.lastIndex = end;
   }
   return spans;
 }
@@ -1264,6 +1294,7 @@ export function stripToolCalls(text: string): string {
 
 function stripUnprotectedToolMarkup(text: string): string {
   const clean = stripToolXmlBlocks(text);
+  let boundaries: Int32Array | undefined;
 
   let out = '';
   let i = 0;
@@ -1283,7 +1314,7 @@ function stripUnprotectedToolMarkup(text: string): string {
     let j = head + headMatch[0].length;
     while (j < clean.length && /\s/.test(clean[j])) j += 1;
     if (clean[j] === '{') {
-      const balanced = extractBalancedObject(clean, j);
+      const balanced = extractBalancedObject(clean, j, boundaries ??= objectBoundaries(clean));
       if (balanced) {
         j = balanced.end + 1;
         while (j < clean.length && /\s/.test(clean[j])) j += 1;

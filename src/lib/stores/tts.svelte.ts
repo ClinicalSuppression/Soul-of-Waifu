@@ -293,7 +293,7 @@ class TtsStore {
   private liveDualHalted: false|'revision'|'limit'|'provider' = false;
   private liveDualSource = '';
   private liveDualTotal = 0;
-  private liveStorageId = '';
+  private liveGeneration = '';
   private liveReadyQueue: string[] = [];
   private liveSynthBusy = false;
   private livePlayBusy = false;
@@ -815,7 +815,7 @@ class TtsStore {
     this.liveMessageId = messageId;
     this.liveClosed = false;
     this.liveDual = dual;
-    this.liveStorageId = dual ? 'sow-mix-v1-'+crypto.randomUUID().replace(/-/g,'').slice(0,10)+':'+messageId : messageId;
+    this.liveGeneration = dual ? crypto.randomUUID().replace(/-/g,'').slice(0,10) : '';
     this.liveDualTotal = 0;
     this.liveDualSource = '';
     this.liveDualEmitted = [];
@@ -967,7 +967,8 @@ class TtsStore {
     this.liveSynthBusy = true;
     const epoch = this.liveEpoch;
     const ownedMixed=this.liveDual;
-    const ownedStorage=this.liveStorageId;
+    const ownedGeneration=this.liveGeneration;
+    const ownedMessage=this.liveMessageId;
     const ownedChar=this.liveCharName;
     try {
       while (this.liveSynthQueue.length > 0) {
@@ -993,7 +994,7 @@ class TtsStore {
       if (epoch !== this.liveEpoch) {
         // A cancelled mixed generation owns a unique temporary prefix.
         // Clean again after the final native write, never a replacement.
-        if(ownedMixed && ownedStorage && ownedStorage!==this.liveStorageId) void ttsDeleteMessageAudio(ownedChar,ownedStorage).catch(()=>{});
+        if(ownedMixed && ownedMessage && ownedGeneration && ownedGeneration!==this.liveGeneration) void ttsDeleteMessageAudio(ownedChar,ownedMessage,ownedGeneration).catch(()=>{});
         return;
       }
       this.liveSynthBusy = false;
@@ -1059,14 +1060,14 @@ class TtsStore {
         ? routeLiveVoice(opts.speak?.voice || '',opts.speak?.extra || {},segment.role)
         : { voice:voiceForSpeechRequest(engine, opts.speak?.voice, opts.voiceType, false),extra:dualVoiceForMode(opts.speak?.extra || {}, 'live') };
       voiceName=routed.voice;
-      const res = await ttsSpeakChunk(segment.text, charName, this.liveStorageId || messageId, index, {
+      const res = await ttsSpeakChunk(segment.text, charName, messageId, index, {
         engine,
         voice: routed.voice,
         extra: {
           ...routed.extra,
           ...(this.pcmId ? { pcm_session:this.pcmId, ephemeral:opts.persist === false } : {}),
         },
-      });
+      }, this.liveGeneration || undefined);
       if (epoch !== this.liveEpoch || (this.liveDualHalted && this.liveDualHalted!=='limit')) return null;
       if (!res?.success || (!this.pcmId && !res.audio_path)) {
         if(this.liveDual) { this.haltDualStream('provider'); this.liveSynthQueue=[]; }
@@ -1091,9 +1092,9 @@ class TtsStore {
     if (!id || (options.expectedId && options.expectedId!==id) || (options.expectedEpoch!==undefined && options.expectedEpoch!==this.liveEpoch)) return cancelled;
     const epoch = this.liveEpoch;
     const charName = this.liveCharName;
-    const storageId=this.liveStorageId||id;
+    const generation=this.liveGeneration || undefined;
     const wasDual=this.liveDual;
-    const cleanup=()=>ttsDeleteMessageAudio(charName,storageId).catch(()=>{});
+    const cleanup=()=>ttsDeleteMessageAudio(charName,id,generation).catch(()=>{});
     this.flushLivePending(true);
     this.liveClosed = true;
     await new Promise<void>(resolve => {
@@ -1120,14 +1121,14 @@ class TtsStore {
     let merged: string | null = null;
     if (!halted && options.concat !== false && this.liveSynthDone > 0) {
       try {
-        const res = await ttsConcatChunks(charName, storageId, this.liveChunkIndex, 120);
+        const res = await ttsConcatChunks(charName, id, this.liveChunkIndex, 120, generation);
         if (res?.success && res.audio_path) merged = res.audio_path;
       } catch (err) {
         appLogger.warn('tts', `live concat failed: ${String((err as Error)?.message || err)}`);
       }
     }
     if (epoch !== this.liveEpoch) {
-      if(wasDual && storageId!==this.liveStorageId) void cleanup();
+      if(wasDual && generation!==this.liveGeneration) void cleanup();
       return cancelled;
     }
     if (halted || options.concat === false) {
@@ -1145,7 +1146,7 @@ class TtsStore {
     this.liveDualHalted = false;
     this.liveDualSource = '';
     this.liveDualTotal = 0;
-    this.liveStorageId = '';
+    this.liveGeneration = '';
     this.liveSynthQueue = [];
     this.liveReadyQueue = [];
     this.preloaded = null;
@@ -1158,7 +1159,7 @@ class TtsStore {
     if (!this.liveMessageId || (owner && (owner.id!==this.liveMessageId || owner.epoch!==this.liveEpoch))) return;
     const charName = this.liveCharName;
     const messageId = this.liveMessageId;
-    void ttsDeleteMessageAudio(charName, this.liveStorageId||messageId).catch(() => {});
+    void ttsDeleteMessageAudio(charName, messageId, this.liveGeneration || undefined).catch(() => {});
     this.liveEpoch++;
     this.releasePcm();
     this.settleLive?.();
@@ -1175,7 +1176,7 @@ class TtsStore {
     this.liveDualHalted = false;
     this.liveDualSource = '';
     this.liveDualTotal = 0;
-    this.liveStorageId = '';
+    this.liveGeneration = '';
     this.liveSynthQueue = [];
     this.liveReadyQueue = [];
     this.preloaded = null;

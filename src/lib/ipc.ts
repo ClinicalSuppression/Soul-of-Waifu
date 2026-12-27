@@ -732,6 +732,7 @@ export async function ttsSpeakChunk(
   messageId: string,
   chunkIndex: number,
   params: TtsSpeakParams = {},
+  generation?: string,
 ): Promise<{ success: boolean; message?: string; audio_path?: string }> {
   if (!isTauri()) {
     throw new Error(
@@ -743,6 +744,7 @@ export async function ttsSpeakChunk(
     characterName,
     messageId,
     chunkIndex,
+    generation,
     engine: params.engine || 'Edge-TTS',
     voice: params.voice || '',
     extra: params.extra || {},
@@ -754,6 +756,7 @@ export async function ttsConcatChunks(
   messageId: string,
   count: number,
   pauseMs = 120,
+  generation?: string,
 ): Promise<{ success: boolean; message?: string; audio_path?: string }> {
   if (!isTauri()) {
     throw new Error(
@@ -765,6 +768,7 @@ export async function ttsConcatChunks(
     messageId,
     count,
     pauseMs,
+    generation,
   });
 }
 
@@ -826,9 +830,9 @@ export async function ttsDeleteCharacterAudio(characterName: string): Promise<vo
   await invoke('tts_delete_character_audio', { characterName });
 }
 
-export async function ttsDeleteMessageAudio(characterName: string, messageId: string): Promise<void> {
+export async function ttsDeleteMessageAudio(characterName: string, messageId: string, generation?: string): Promise<void> {
   if (!isTauri()) return;
-  await invoke('tts_delete_message_audio', { characterName, messageId });
+  await invoke('tts_delete_message_audio', { characterName, messageId, generation });
 }
 
 export async function ttsListRvcModels(): Promise<any[]> {

@@ -21,7 +21,7 @@ test('live store accepts opt-in dual voice, retaining the existing queue',()=>{
  const ctx={cancelLiveStream(){},stopAudio(){},speakEpoch:0,liveEpoch:0,streamedMessageIds:new Set()};
  assert.equal(begin.call(ctx,'Test','m1',opts,(s:string)=>s),true);
  assert.equal((ctx as any).liveDual,true);
- assert.match((ctx as any).liveStorageId,/^sow-mix-v1-[0-9a-f]{10}:m1$/);
+ assert.match((ctx as any).liveGeneration,/^[0-9a-f]{10}$/);
 });
 test('live queue flushes only ready role-specific segments without waiting for final',()=>{
  const flush=method<Function>('  private flushLivePending(','  private enqueueLiveSegment(',{...stream,livePhrases,TTS_STREAM_MAX_CHUNKS:150});
@@ -36,10 +36,11 @@ test('live queue flushes only ready role-specific segments without waiting for f
 test('live IPC sends narrator and dialogue IDs separately, without re-parsing',async()=>{
  const calls:any[]=[];
  const synth=method<Function>('  private async synthesizeLiveSegment(','  async finishLiveStream(',{...dual,...stream,ttsSpeakChunk:async(...a:any[])=>{calls.push(a);return{success:true,audio_path:'neutral.wav'}},appLogger:{info(){},warn(){}}});
- const ctx={liveOpts:opts,liveDual:true,liveCharName:'Test',liveMessageId:'m1',liveEpoch:3,pcmId:null,toastBackendError(){throw new Error('Unexpected error')}};
+ const ctx={liveOpts:opts,liveDual:true,liveCharName:'Test',liveMessageId:'sow-mix-v1-0123456789:other',liveGeneration:'abcdef0123',liveEpoch:3,pcmId:null,toastBackendError(){throw new Error('Unexpected error')}};
  await synth.call(ctx,{text:'She waves.',role:'narration'},0,3);
  await synth.call(ctx,{text:'Hello.',role:'dialogue'},1,3);
  assert.deepEqual(calls.map(a=>[a[0],a[4].voice,a[4].extra.dual_voice_enabled]),[['She waves.','amelia',undefined],['Hello.','kitty',undefined]]);
+ assert.deepEqual(calls.map(a=>[a[2],a[5]]),Array(2).fill(['sow-mix-v1-0123456789:other','abcdef0123']));
 });
 test('appended mixed streaming prefixes never change previously emitted words or roles',()=>{
  const raw='*She waits.* "First sentence. Do not rush. Next sentence."\n*Birds sing.* "Goodbye."';
@@ -76,6 +77,7 @@ test('legacy single-voice requests still keep their original voice and parameter
  const ctx={liveOpts:{speak:{engine:'Custom',voice:'kitty',extra:{model:'neutts-mini-1',speed:1}}},liveDual:false,liveCharName:'Test',liveMessageId:'m1',liveEpoch:3,pcmId:null,toastBackendError(){}};
  await synth.call(ctx,{text:'Hello.'},0,3);
  assert.deepEqual(calls.map(a=>[a[0],a[4].voice,a[4].extra]),[['Hello.','kitty',{model:'neutts-mini-1',speed:1}]]);
+ assert.deepEqual(calls.map(a=>[a[2],a[5]]),[['m1',undefined]]);
 });
 test('revision halt drops queued speech and owned PCM and active playback',()=>{
  const halt=method<Function>('  private haltDualStream(','  private async runLiveSynth(',{appLogger:{warn(){}},i18n:{pick:()=>({mixedStreamStopped:()=>'',voiceTitle:'Voice'})},ttsRuntimeRu:{},ttsRuntimeEn:{},sow_toast(){}});
@@ -106,7 +108,7 @@ test('new tool round resets comparison only for its owner; total and queue stay 
 test('halted finalizer cannot concatenate, persist, or suggest full replay',async()=>{
  let combined=0;
  const fn=method<Function>('  async finishLiveStream(','  cancelLiveStream(',{ttsConcatChunks:async()=>{combined++;return{success:true,audio_path:'must-not-exist.wav'}},ttsDeleteMessageAudio:async()=>{},invoke:async()=>{},appLogger:{info(){},warn(){}}});
- const ctx={liveMessageId:'m',liveStorageId:'m_mix_123',liveEpoch:3,liveCharName:'Test',liveDual:true,liveDualHalted:'revision',livePlayDone:0,liveSynthDone:1,pcmId:'',liveChunkIndex:1,streamedMessageIds:new Set(['m']),flushLivePending(){},checkSettled(){(this as any).settleLive()},audio:null,speakingMessageId:'m'};
+ const ctx={liveMessageId:'m',liveGeneration:'m_mix_123',liveEpoch:3,liveCharName:'Test',liveDual:true,liveDualHalted:'revision',livePlayDone:0,liveSynthDone:1,pcmId:'',liveChunkIndex:1,streamedMessageIds:new Set(['m']),flushLivePending(){},checkSettled(){(this as any).settleLive()},audio:null,speakingMessageId:'m'};
  const result=await fn.call(ctx,{expectedId:'m'});
  assert.deepEqual(result,{status:'halted',audioPath:null,played:false});
  assert.equal(ctx.liveMessageId,null);
@@ -122,7 +124,7 @@ test('delayed PCM setup is canceled if mixed stream halts before session admissi
 test('halted mixed chat retains turn marker so later autospeak does not replay',async()=>{
  let combined=0;
  const fn=method<Function>('  async finishLiveStream(','  cancelLiveStream(',{ttsConcatChunks:async()=>{combined++;return{success:true,audio_path:'must-not-exist.wav'}},ttsDeleteMessageAudio:async()=>{},invoke:async()=>{},appLogger:{info(){},warn(){}}});
- const ctx={liveMessageId:'m',liveStorageId:'m_mix_123',liveEpoch:3,liveCharName:'Test',liveDual:true,liveDualHalted:'revision',livePlayDone:0,liveSynthDone:1,pcmId:'',liveChunkIndex:1,streamedMessageIds:new Set(['m']),flushLivePending(){},checkSettled(){(this as any).settleLive()},audio:null,speakingMessageId:'m'};
+ const ctx={liveMessageId:'m',liveGeneration:'m_mix_123',liveEpoch:3,liveCharName:'Test',liveDual:true,liveDualHalted:'revision',livePlayDone:0,liveSynthDone:1,pcmId:'',liveChunkIndex:1,streamedMessageIds:new Set(['m']),flushLivePending(){},checkSettled(){(this as any).settleLive()},audio:null,speakingMessageId:'m'};
  const result=await fn.call(ctx,{expectedId:'m'});
  assert.equal(result.status,'halted');
  assert.ok(ctx.streamedMessageIds.has('m'));
@@ -133,7 +135,7 @@ test('in-flight synthesis cannot enter playback after a revision halt or send st
  const pending=new Promise<string>(r=>{done=r});
  let invoked=0,played=0;
  const fn=method<Function>('  private async runLiveSynth(','  private preloaded:',{settingsStore:{system:{voiceConfig:{native:false}}},appLogger:{warn(){}},ttsDeleteMessageAudio:async()=>{}});
- const ctx={liveSynthBusy:false,liveEpoch:1,liveMessageId:'m',liveStorageId:'m_mix_1',liveCharName:'Test',liveDual:true,liveDualHalted:false as boolean|string,liveSynthQueue:[{text:'One.',role:'narration'},{text:'Old.',role:'dialogue'}],liveReadyQueue:[],liveChunkIndex:0,liveSynthDone:0,pcmId:'',livePlayBusy:false,synthesizeLiveSegment(){invoked++;return pending},runLivePlay(){played++},checkSettled(){},runLiveSynth:()=>{}};
+ const ctx={liveSynthBusy:false,liveEpoch:1,liveMessageId:'m',liveGeneration:'m_mix_1',liveCharName:'Test',liveDual:true,liveDualHalted:false as boolean|string,liveSynthQueue:[{text:'One.',role:'narration'},{text:'Old.',role:'dialogue'}],liveReadyQueue:[],liveChunkIndex:0,liveSynthDone:0,pcmId:'',livePlayBusy:false,synthesizeLiveSegment(){invoked++;return pending},runLivePlay(){played++},checkSettled(){},runLiveSynth:()=>{}};
  const run=fn.call(ctx);
  ctx.liveDualHalted='revision';ctx.liveSynthQueue=[];ctx.liveReadyQueue=[];
  done('old.wav');await run;
@@ -151,12 +153,12 @@ test('mixed visibility filter runs before unsafe expansion and after expanded te
 test('late synthesis writes are reaped using the cancelled generation prefix only',async()=>{
  let done!:(s:string)=>void;
  const pending=new Promise<string>(r=>{done=r}); const cleaned:any[]=[];
- const fn=method<Function>('  private async runLiveSynth(','  private preloaded:',{settingsStore:{system:{voiceConfig:{native:false}}},appLogger:{warn(){}},ttsDeleteMessageAudio:async(c:unknown,id:unknown)=>{cleaned.push([c,id])}});
- const ctx={liveSynthBusy:false,liveEpoch:1,liveMessageId:'m',liveStorageId:'m_mix_old',liveCharName:'Test',liveDual:true,liveDualHalted:false,liveSynthQueue:[{text:'One.',role:'narration'}],liveChunkIndex:0,synthesizeLiveSegment(){return pending}};
+ const fn=method<Function>('  private async runLiveSynth(','  private preloaded:',{settingsStore:{system:{voiceConfig:{native:false}}},appLogger:{warn(){}},ttsDeleteMessageAudio:async(c:unknown,id:unknown,generation:unknown)=>{cleaned.push([c,id,generation])}});
+ const ctx={liveSynthBusy:false,liveEpoch:1,liveMessageId:'m',liveGeneration:'m_mix_old',liveCharName:'Test',liveDual:true,liveDualHalted:false,liveSynthQueue:[{text:'One.',role:'narration'}],liveChunkIndex:0,synthesizeLiveSegment(){return pending}};
  const run=fn.call(ctx);
- ctx.liveEpoch=2;ctx.liveStorageId='m_mix_new';ctx.liveSynthBusy=true;
+ ctx.liveEpoch=2;ctx.liveGeneration='m_mix_new';ctx.liveSynthBusy=true;
  done('old.wav');await run;
- assert.deepEqual(cleaned,[['Test','m_mix_old']]);
+ assert.deepEqual(cleaned,[['Test','m','m_mix_old']]);
  assert.equal(ctx.liveSynthBusy,true);
 });
 
@@ -189,7 +191,7 @@ test('late text and cancellation for a superseded generation cannot touch a repl
  const push=method<Function>('  pushLiveText(','  private flushLivePending(',{...stream});
  const cancel=method<Function>('  cancelLiveStream(','  async invalidateMessageAudio(',{ttsDeleteMessageAudio:async()=>{}});
  let flushed=0,stopped=0;
- const ctx={liveMessageId:'same',liveEpoch:8,liveClosed:false,liveDual:true,liveDualHalted:false,liveDualSource:'B',liveStorageId:'B',liveCharName:'Test',liveSynthQueue:['B'],liveReadyQueue:['B'],streamedMessageIds:new Set(['same']),projectMixedLive:(s:string)=>s,flushLivePending(){flushed++},releasePcm(){stopped++},stopAudio(){stopped++}};
+ const ctx={liveMessageId:'same',liveEpoch:8,liveClosed:false,liveDual:true,liveDualHalted:false,liveDualSource:'B',liveGeneration:'B',liveCharName:'Test',liveSynthQueue:['B'],liveReadyQueue:['B'],streamedMessageIds:new Set(['same']),projectMixedLive:(s:string)=>s,flushLivePending(){flushed++},releasePcm(){stopped++},stopAudio(){stopped++}};
  const old={id:'same',epoch:7};
  push.call(ctx,'A',old);
  cancel.call(ctx,old);
@@ -281,13 +283,120 @@ test('voice caller sends malformed XML-only tool errors back through successive 
  assert.ok(messages.every(m=>m.content.includes('TOOL_ARGS_INVALID')&&m.content.includes('XML_BAD_JSON')));
 });
 
-test('cancelled XML voice tool rounds cannot dispatch further tools or follow-up provider work',async()=>{
+test('voice caller does not execute unadvertised XML-only tool calls',async()=>{
+ const registry=fs.readFileSync(new URL('../src/lib/tools/registry.ts',import.meta.url),'utf8');
+ const a=registry.indexOf('function extractBalancedObject('),b=registry.indexOf('export function stripToolCalls(',a);
+ const parserJs=ts.transpileModule(registry.slice(a,b).replaceAll('export function','function').replace('export interface','interface'),{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.None}}).outputText;
+ const parse=new Function('findHiddenXmlClose','ownSpec','externalTools',parserJs+'\nreturn parseToolCalls')(stream.findHiddenXmlClose,()=>true,[]);
+ const calling=fs.readFileSync(new URL('../src/lib/stores/calling.svelte.ts',import.meta.url),'utf8');
+ const start=calling.indexOf('      let finalSpeech = speech || full;');
+ const end=calling.indexOf('        finalSpeech = stripToolCalls(finalSpeech);',start)+'        finalSpeech = stripToolCalls(finalSpeech);'.length;
+ assert.ok(start>=0&&end>start);
+ const fragment=calling.slice(start,end)+'\n      }\n      return finalSpeech;';
+ const wrapped='async function run(speech:string){'+fragment.replace("await import('../tools/registry')",'mockRegistry')+'}';
+ const body=ts.transpileModule(wrapped,{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.None}}).outputText;
+ const xml=(query:string)=>'<tool_call>'+JSON.stringify({name:'lookup',arguments:{query}})+'</tool_call>';
+ const samples=[xml('plain'),xml('literal [TOOL:example]'), '\x60[TOOL:example]\x60 '+xml('plain'), '\x60\x60\x60text\n[TOOL:example]\n\x60\x60\x60\n'+xml('plain')];
+ const messages:any[]=[];let executed=0;
+ const bindings={mockRegistry:{parseToolCalls:parse,stripToolCalls:stream.stripToolXmlBlocks,isVoiceCallable:()=>true,executeTool:async()=>{executed++;return null}},full:'',toolsEnabled:true,baseMessages:[],liveOwner:null,myTurn:1,ttsStore:{},snapshot:{},char:{name:'Test'},signal:new AbortController().signal,enabledMap:{},voiceToolResultText:()=>'',sendViaActiveProvider:async(convo:any[])=>{messages.push(convo.at(-1));return{text:'Visible.'}}};
+ const run=new Function(...Object.keys(bindings),body+'\nreturn run')(...Object.values(bindings));
+ for(const sample of samples){
+  await run.call({turnEpoch:1,callIsStopped:false},sample);
+  assert.equal(messages.length,0,sample);assert.equal(executed,0,sample);
+ }
+ await run.call({turnEpoch:1,callIsStopped:false},'[TOOL:lookup] '+xml('literal [TOOL:example]'));
+ assert.equal(messages.length,1,'actual adjacent bracket initiates one round');
+ assert.equal(executed,2,'actual bracket and XML execute, literal marker does not');
+ messages.length=0;executed=0;
+ await run.call({turnEpoch:1,callIsStopped:false},'[TOOL:lookup {bad}] '+xml('plain'));
+ assert.equal(messages.length,1,'malformed top-level bracket receives diagnostic');
+ assert.equal(executed,0,'malformed bracket cannot authorize XML execution');
+ assert.match(messages[0].content,/TOOL_ARGS_INVALID/);
+ assert.equal(parse(xml('literal [TOOL:example]'))[0].name,'lookup','default text mode still parses XML');
+});
+
+test('voice recovery rejects nested markers in malformed bracket argument strings',async()=>{
+ const registry=fs.readFileSync(new URL('../src/lib/tools/registry.ts',import.meta.url),'utf8');
+ const a=registry.indexOf('function extractBalancedObject('),b=registry.indexOf('export function voiceCallableTools(',a);
+ const parserJs=ts.transpileModule(registry.slice(a,b).replaceAll('export function','function').replace('export interface','interface'),{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.None}}).outputText;
+ const {parse,strip}=new Function('findHiddenXmlClose','stripToolXmlBlocks','ownSpec','externalTools',parserJs+'\nreturn {parse:parseToolCalls,strip:stripToolCalls}')(stream.findHiddenXmlClose,stream.stripToolXmlBlocks,()=>true,[]);
+ const calling=fs.readFileSync(new URL('../src/lib/stores/calling.svelte.ts',import.meta.url),'utf8');
+ const start=calling.indexOf('      let finalSpeech = speech || full;');
+ const end=calling.indexOf('        finalSpeech = stripToolCalls(finalSpeech);',start)+'        finalSpeech = stripToolCalls(finalSpeech);'.length;
+ assert.ok(start>=0&&end>start);
+ const fragment=calling.slice(start,end)+'\n      }\n      return finalSpeech;';
+ const wrapped='async function run(speech:string){'+fragment.replace("await import('../tools/registry')",'mockRegistry')+'}';
+ const body=ts.transpileModule(wrapped,{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.None}}).outputText;
+ const xml='<tool_call>{"name":"get_system_info"}</tool_call>';
+ const literal='[TOOL:get_system_info]';
+ const malformed=[
+  '[TOOL:web_search {"query":"literal '+literal+'"',
+  '[TOOL:web_search {"query":"literal '+literal,
+  '[TOOL:web_search {"query":"escaped '+String.fromCharCode(92)+'" '+literal,
+  '[TOOL:web_search {bad "literal '+literal+'"}',
+  '[TOOL:web_search {"query":'+JSON.stringify('escaped " '+literal),
+  '[TOOL:web_search {"query":'+JSON.stringify('nested '+xml+' '+literal),
+ ];
+ const messages:any[]=[];const executed:string[]=[];
+ const bindings={mockRegistry:{parseToolCalls:parse,stripToolCalls:strip,isVoiceCallable:()=>true,executeTool:async(name:string)=>{executed.push(name);return null}},full:'',toolsEnabled:true,baseMessages:[],liveOwner:null,myTurn:1,ttsStore:{},snapshot:{},char:{name:'Test'},signal:new AbortController().signal,enabledMap:{},voiceToolResultText:()=>'',sendViaActiveProvider:async(convo:any[])=>{messages.push(convo.at(-1));return{text:'Visible.'}}};
+ const run=new Function(...Object.keys(bindings),body+'\nreturn run')(...Object.values(bindings));
+ const executable=(text:string,mode:'text'|'voice')=>parse(text,mode).filter((c:any)=>!c.parseError).map((c:any)=>c.name);
+ for(const bad of malformed) for(const prefix of ['',xml+' ']){
+  const input=prefix+bad;
+  assert.deepEqual(executable(input,'text'),prefix?['get_system_info']:[],input);
+  assert.deepEqual(executable(input,'voice'),[],input);
+  assert.ok(parse(input,'voice').some((c:any)=>c.parseError));
+  assert.equal(strip(input),'',input);
+  messages.length=0;executed.length=0;
+  await run.call({turnEpoch:1,callIsStopped:false},input);
+  assert.deepEqual(executed,[],input);assert.equal(messages.length,1,input);
+ }
+ for(const bad of [malformed[0],malformed[3],malformed[4],malformed[5],'[TOOL:web_search {']) for(const prefix of ['',xml+' ']){
+  const input=prefix+bad+' [TOOL:lookup]';
+  const expected=prefix?['get_system_info','lookup']:['lookup'];
+  assert.deepEqual(executable(input,'text'),expected,input);
+  assert.deepEqual(executable(input,'voice'),expected,input);
+  assert.equal(strip(input),'',input);
+  messages.length=0;executed.length=0;
+  await run.call({turnEpoch:1,callIsStopped:false},input);
+  assert.deepEqual(executed,expected,input);assert.equal(messages.length,1,input);
+ }
+ const valid=xml+' [TOOL:web_search '+JSON.stringify({query:'literal '+literal})+']';
+ assert.deepEqual(executable(valid,'voice'),['get_system_info','web_search']);
+ assert.deepEqual(executable(valid,'text'),['get_system_info','web_search']);
+ assert.equal(strip(valid),'');
+});
+
+test('voice caller retains closed malformed XML diagnostics without bracket initiation',async()=>{
+ const registry=fs.readFileSync(new URL('../src/lib/tools/registry.ts',import.meta.url),'utf8');
+ const a=registry.indexOf('function extractBalancedObject('),b=registry.indexOf('export function stripToolCalls(',a);
+ const parserJs=ts.transpileModule(registry.slice(a,b).replaceAll('export function','function').replace('export interface','interface'),{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.None}}).outputText;
+ const parse=new Function('findHiddenXmlClose','ownSpec','externalTools',parserJs+'\nreturn parseToolCalls')(stream.findHiddenXmlClose,()=>true,[]);
+ const calling=fs.readFileSync(new URL('../src/lib/stores/calling.svelte.ts',import.meta.url),'utf8');
+ const start=calling.indexOf('      let finalSpeech = speech || full;');
+ const end=calling.indexOf('        finalSpeech = stripToolCalls(finalSpeech);',start)+'        finalSpeech = stripToolCalls(finalSpeech);'.length;
+ assert.ok(start>=0&&end>start);
+ const fragment=calling.slice(start,end)+'\n      }\n      return finalSpeech;';
+ const wrapped='async function run(speech:string){'+fragment.replace("await import('../tools/registry')",'mockRegistry')+'}';
+ const body=ts.transpileModule(wrapped,{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.None}}).outputText;
+ const malformed='<tool_call>{bad}</tool_call>';
+ const messages:any[]=[];let executed=0;
+ const bindings={mockRegistry:{parseToolCalls:parse,stripToolCalls:stream.stripToolXmlBlocks,isVoiceCallable:()=>true,executeTool:async()=>{executed++;return null}},full:'',toolsEnabled:true,baseMessages:[],liveOwner:null,myTurn:1,ttsStore:{},snapshot:{},char:{name:'Test'},signal:new AbortController().signal,enabledMap:{},voiceToolResultText:()=>'',sendViaActiveProvider:async(convo:any[])=>{messages.push(convo.at(-1));return{text:'Visible.'}}};
+ const run=new Function(...Object.keys(bindings),body+'\nreturn run')(...Object.values(bindings));
+ assert.equal(await run.call({turnEpoch:1,callIsStopped:false},malformed),'Visible.');
+ assert.equal(executed,0);assert.equal(messages.length,1);
+ assert.match(messages[0].content,/TOOL_ARGS_INVALID/);
+ assert.match(messages[0].content,/XML_BAD_JSON/);
+ assert.ok(parse(malformed,'text')[0].parseError);
+});
+
+test('cancelled bracket voice tool rounds cannot dispatch further tools or follow-up provider work',async()=>{
  const calling=fs.readFileSync(new URL('../src/lib/stores/calling.svelte.ts',import.meta.url),'utf8');
  const start=calling.indexOf('      let finalSpeech = speech || full;');
  const end=calling.indexOf('        finalSpeech = stripToolCalls(finalSpeech);',start)+'        finalSpeech = stripToolCalls(finalSpeech);'.length;
  const wrapped='async function run(speech:string){'+(calling.slice(start,end)+'\n      }\n      return finalSpeech;').replace("await import('../tools/registry')",'mockRegistry')+'}';
  const js=ts.transpileModule(wrapped,{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.None}}).outputText;
- const xml='<tool_call>{"name":"lookup","arguments":{}}</tool_call>';
+ const xml='[TOOL:lookup]';
  for(const phase of ['tool','provider']){
   const ctx={turnEpoch:1,callIsStopped:false};
   const abort=new AbortController();let tools=0,providers=0;
@@ -535,6 +644,45 @@ test('accepted recording survives a selected-chat switch within the same shard w
  assert.equal(otherMessage.tts_audio,undefined);
 });
 
+test('accepted recording reconciles a freshly loaded same-character shard snapshot',async()=>{
+ const source=fs.readFileSync(new URL('../src/lib/stores/characters.svelte.ts',import.meta.url),'utf8');
+ const helperStart=source.indexOf('function clearShardMessageAudio('),helperEnd=source.indexOf('const SHARDS_MIRROR_KEY',helperStart);
+ const a=source.indexOf('  async attachLiveMessageAudioIfCurrent('),b=source.indexOf('  async reloadActiveShard(',a);
+ const q=source.indexOf('  private enqueueWrite<'),qe=source.indexOf('  activeCharacter =',q);
+ const wrapper=source.slice(helperStart,helperEnd)+source.slice(q,qe).trim().replace(/^private /,'function ')+source.slice(a,b).trim().replace(/^async /,'async function ');
+ const js=ts.transpileModule(wrapper,{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.None}}).outputText;
+ for(const scenario of ['unchanged','already persisted','changed variant','changed text','new recording','different character']){
+ let release!:(result:boolean)=>void,entered!:()=>void;
+ const started=new Promise<void>(r=>{entered=r});
+ const pending=new Promise<boolean>(r=>{release=r});
+ const bindings={setMessageAudioIfCurrent:async()=>{entered();return pending}};
+ const real=new Function(...Object.keys(bindings),js+'\nreturn {enqueueWrite,attachLiveMessageAudioIfCurrent}')(...Object.values(bindings));
+ const oldMessage={message_id:'m',current_variant_id:'default',variants:[{variant_id:'default',text:'old'}]} as any;
+ const otherMessage={message_id:'m',current_variant_id:'default',variants:[{variant_id:'default',text:'other'}]} as any;
+ const shard={character_name:'Test',current_chat:'chat1',chats:{chat1:{chat_content:{m:oldMessage}},chat2:{chat_content:{m:otherMessage}}}};
+ const ctx={activeShard:shard,resolveShardName:()=> ctx.activeShard.character_name,writeQueue:Promise.resolve(),enqueueWrite:real.enqueueWrite};
+ const attachment=real.attachLiveMessageAudioIfCurrent.call(ctx,'Test','chat1','m','default','old',[],'old.wav');
+ await started;
+ const replacement=structuredClone(shard);
+ ctx.activeShard=replacement;
+ replacement.current_chat='chat2';
+ const current=replacement.chats.chat1.chat_content.m;
+ if(scenario==='already persisted') current.tts_audio=['old.wav'];
+ if(scenario==='changed variant') current.current_variant_id='changed';
+ if(scenario==='changed text') current.variants[0].text='changed';
+ if(scenario==='new recording') current.tts_audio=['new.wav'];
+ if(scenario==='different character') replacement.character_name='Other';
+ let saved:any;
+ const save=ctx.enqueueWrite(async()=>{saved=(replacement.chats.chat1.chat_content.m as any).tts_audio});
+ release(true);
+ const accepted=scenario==='unchanged'||scenario==='already persisted';
+ assert.equal(await attachment,accepted,scenario);await save;
+ assert.deepEqual(saved,accepted?['old.wav']:scenario==='new recording'?['new.wav']:undefined,scenario);
+ assert.equal(replacement.chats.chat2.chat_content.m.tts_audio,undefined);
+ assert.equal(oldMessage.tts_audio,undefined);
+ }
+});
+
 test('both SSE adapters mark only output that was actually stripped',()=>{
  const registry=fs.readFileSync(new URL('../src/lib/tools/registry.ts',import.meta.url),'utf8');
  const a=registry.indexOf('function extractBalancedObject('),b=registry.indexOf('export function voiceCallableTools(',a);
@@ -713,4 +861,40 @@ test('paired inline code spans keep tool examples literal without swallowing rea
  assert.deepEqual(parse(adjacentFence),[valid]);
  assert.equal(strip(adjacentFence),inlineExplicit,'inline example must survive a following multiline reply');
  assert.deepEqual(parse('Unmatched '+t+' punctuation\n'+toolFence+'\n'+t),[valid],'unmatched inline opener cannot swallow a genuine tool fence');
+});
+
+test('invalid explicit tool fences are sanitized without becoming executable calls',()=>{
+ const registry=fs.readFileSync(new URL('../src/lib/tools/registry.ts',import.meta.url),'utf8');
+ const a=registry.indexOf('function extractBalancedObject('),b=registry.indexOf('export function voiceCallableTools(',a);
+ const js=ts.transpileModule(registry.slice(a,b).replaceAll('export function','function').replace('export interface','interface'),{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.None}}).outputText;
+ const {parse,strip}=new Function('findHiddenXmlClose','stripToolXmlBlocks','ownSpec','externalTools',js+'\nreturn {parse:parseToolCalls,strip:stripToolCalls}')(stream.findHiddenXmlClose,stream.stripToolXmlBlocks,()=>true,[]);
+ const chat=fs.readFileSync(new URL('../src/lib/api/chat-client.ts',import.meta.url),'utf8');
+ const fence='\x60\x60\x60tool_call\n{bad JSON}\n\x60\x60\x60';
+ const input='Visible.\n'+fence;
+ assert.ok(parse(input).some((c:any)=>c.parseError));
+ assert.equal(strip(input),'Visible.');
+ for(const provider of ['fetchOpenAiSse','fetchAnthropicSse']){
+  const start=chat.indexOf('    const beforeToolStrip = state.speech;',chat.indexOf('export async function '+provider+'('));
+  const end=chat.indexOf('\n    };',chat.indexOf('    return {',start))+'\n    };'.length;
+  const run=new Function('state','parseToolCalls','stripToolCalls','toolCollector','toolSlots',chat.slice(start,end));
+  assert.deepEqual(run({speech:input,thought:''},parse,strip,{finish:()=>[]},[]),{text:'Visible.',thought:'',strippedToolMarkup:true},provider);
+ }
+});
+
+test('malformed bracket pre-scan and stripping remain bounded with repeated unmatched arguments',()=>{
+ const registry=fs.readFileSync(new URL('../src/lib/tools/registry.ts',import.meta.url),'utf8');
+ const a=registry.indexOf('function extractBalancedObject('),b=registry.indexOf('export function voiceCallableTools(',a);
+ const js=ts.transpileModule(registry.slice(a,b).replaceAll('export function','function').replace('export interface','interface'),{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.None}}).outputText;
+ const {parse,strip}=new Function('findHiddenXmlClose','stripToolXmlBlocks','ownSpec','externalTools',js+'\nreturn {parse:parseToolCalls,strip:stripToolCalls}')(stream.findHiddenXmlClose,stream.stripToolXmlBlocks,()=>true,[]);
+ const repeated='[TOOL:x {'.repeat(10000);
+ const start=performance.now();
+ const diagnostics=parse(repeated);strip(repeated);
+ const ms=performance.now()-start;
+ assert.ok(ms<1200,`90k malformed argument parse/strip took ${Math.round(ms)} ms`);
+ assert.equal(diagnostics.length,8);
+ const valid='[TOOL:web_search '+JSON.stringify({query:'preserve " literal { and }'})+']';
+ const after=parse('[TOOL:x { '+valid);
+ assert.equal(after[0].parseError,'UNTERMINATED_ARGS');
+ assert.equal(after[1].name,'web_search');
+ assert.equal(after[1].args.query,'preserve " literal { and }');
 });
