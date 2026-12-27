@@ -2,6 +2,7 @@ import {
   getCharactersIndex,
   getCharacterShard,
   saveCharacterShard,
+  setMessageAudioIfCurrent,
   renameCharacter as ipcRenameCharacter,
   deleteCharacter as ipcDeleteCharacter,
   deleteChatMessage as ipcDeleteChatMessage,
@@ -21,7 +22,19 @@ import { settingsStore } from './settings.svelte';
 import { tokenStore } from './tokens.svelte';
 import type { CharacterItem } from './chat.svelte';
 export type { CharacterItem };
-import type { CharacterShard, CharactersIndex, ShardChatSession } from '../types/contracts';
+import type { CharacterShard, CharactersIndex, ShardChatSession, ShardChatMessage } from '../types/contracts';
+function clearShardMessageAudio(msg: ShardChatMessage): void {
+  delete (msg as any).tts_audio;
+  if (msg.extra) delete msg.extra.tts_audio;
+}
+
+function shardMessageAudioMatches(msg: ShardChatMessage, expected: string[]): boolean {
+  const recorded = [(msg as any).tts_audio, msg.extra?.tts_audio].filter((v) => v != null);
+  return recorded.length ? recorded.every((v) =>
+    Array.isArray(v) && v.length === expected.length && v.every((path, i) => path === expected[i])
+  ) : expected.length === 0;
+}
+
 const SHARDS_MIRROR_KEY = 'sow_shards_v3';
 interface ShardsMirror {
   index: CharactersIndex;
@@ -811,6 +824,29 @@ class CharactersStore {
     });
   }
 
+  async attachLiveMessageAudioIfCurrent(
+    charName: string, chatId: string, messageId: string,
+    expectedVariant: string, expectedText: string, expectedAudio: string[], audioPath: string,
+  ): Promise<boolean> {
+    // Serialize with full-shard writes and mirror accepted recordings.
+    return this.enqueueWrite(async () => {
+      const shard = this.activeShard;
+      const target = shard?.chats?.[chatId]?.chat_content?.[messageId];
+      const matches = () => !!target && this.activeShard === shard &&
+        this.resolveShardName() === charName && shard?.current_chat === chatId &&
+        shard.chats[chatId]?.chat_content?.[messageId] === target &&
+        target.current_variant_id === expectedVariant &&
+        target.variants.find((v) => v.variant_id === expectedVariant)?.text === expectedText &&
+        shardMessageAudioMatches(target, expectedAudio);
+      if (!matches()) return false;
+      if (!await setMessageAudioIfCurrent(charName, chatId, messageId, expectedVariant, expectedText, expectedAudio, audioPath)) return false;
+      if (!matches() || !target) return false;
+      clearShardMessageAudio(target);
+      (target as any).tts_audio = [audioPath];
+      return true;
+    });
+  }
+
   async reloadActiveShard(targetName?: string): Promise<CharacterShard | null> {
     try {
       await this.writeQueue;
@@ -897,6 +933,7 @@ class CharactersStore {
     const total = targetMsg.variants.length;
     const newIdx = (validCurIdx + direction + total) % total;
 
+    clearShardMessageAudio(targetMsg);
     targetMsg.current_variant_id = targetMsg.variants[newIdx].variant_id;
     targetMsg.thought = targetMsg.variants[newIdx].thought;
     this.invalidateSummaryForMessage(chat, targetMsg.sequence_number);
@@ -927,6 +964,7 @@ class CharactersStore {
       }
       activeVariant.text = newText;
     }
+    clearShardMessageAudio(targetMsg);
     if (newEmotion) {
       targetMsg.emotion = newEmotion;
       chat.current_emotion = newEmotion;
@@ -1046,6 +1084,7 @@ class CharactersStore {
       thought: newThought,
       created_at: new Date().toISOString(),
     });
+    clearShardMessageAudio(targetMsg);
     targetMsg.current_variant_id = newVariantId;
     targetMsg.thought = newThought;
     this.invalidateSummaryForMessage(chat, targetMsg.sequence_number);

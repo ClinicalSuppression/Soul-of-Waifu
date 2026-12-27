@@ -1435,6 +1435,55 @@ impl StorageService {
             Self::save_character_shard_inner(char_name, shard)?;
         Ok(())
     }
+    // Compare and update under the shard lock shared by variant edits.
+    pub fn set_message_audio_if_current(
+        char_name: &str,
+        chat_id: &str,
+        message_id: &str,
+        expected_variant: &str,
+        expected_text: &str,
+        expected_audio: &[String],
+        audio_path: String,
+    ) -> Result<bool, String> {
+        if chat_id.is_empty() || expected_variant.is_empty() || audio_path.is_empty() {
+            return Ok(false);
+        }
+        let char_lock = Self::shard_lock(char_name);
+        let _guard = char_lock.write().unwrap_or_else(|e| e.into_inner());
+        let mut shard = Self::load_character_shard(char_name)?;
+        let Some(msg) = shard.chats.get_mut(chat_id)
+            .and_then(|session| session.chat_content.get_mut(message_id)) else {
+            return Ok(false);
+        };
+        if msg.current_variant_id != expected_variant ||
+            msg.variants.iter().find(|v| v.variant_id == expected_variant)
+                .map(|v| v.text.as_str()) != Some(expected_text) {
+            return Ok(false);
+        }
+        let expected = serde_json::json!(expected_audio);
+        // Recognize both legacy nested and current flattened audio.
+        // A conflicting recording must never be overwritten.
+        let recorded = [
+            msg.extra.get("tts_audio"),
+            msg.extra.get("extra").and_then(|extra| extra.get("tts_audio")),
+        ];
+        let mut found = false;
+        for audio in recorded.into_iter().flatten().filter(|audio| !audio.is_null()) {
+            found = true;
+            if audio != &expected {
+                return Ok(false);
+            }
+        }
+        if !found && !expected_audio.is_empty() {
+            return Ok(false);
+        }
+        if let Some(extra) = msg.extra.get_mut("extra").and_then(serde_json::Value::as_object_mut) {
+            extra.remove("tts_audio");
+        }
+        msg.extra.insert("tts_audio".to_string(), serde_json::json!([audio_path]));
+        Self::save_character_shard_inner(char_name, shard)?;
+        Ok(true)
+    }
     pub fn backfill_message_timestamps(
         char_name: &str,
         chat_id: Option<&str>,
@@ -1536,5 +1585,79 @@ impl StorageService {
             .iter()
             .map(|t| bpe.encode_ordinary(t).len())
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod live_audio_storage_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn live_audio_guard_checks_disk_state_under_the_shard_lock() {
+        // Run the storage fixture in an isolated child: PathResolver's
+        // process-wide root override must never affect any other test.
+        const ROOT_ENV: &str = "SOW_LIVE_AUDIO_TEST_ROOT";
+        let root = match std::env::var_os(ROOT_ENV) {
+            Some(root) => PathBuf::from(root),
+            None => {
+                let parent = std::env::temp_dir();
+                let root = parent.join(format!("sow-live-audio-test-{}", uuid::Uuid::new_v4()));
+                std::fs::create_dir(&root).unwrap();
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "services::storage::live_audio_storage_tests::live_audio_guard_checks_disk_state_under_the_shard_lock", "--nocapture"])
+                    .env(ROOT_ENV, &root)
+                    .output().unwrap();
+                // Only the freshly created, uniquely named fixture is removed.
+                if root.parent() == Some(parent.as_path()) {
+                    std::fs::remove_dir_all(&root).unwrap();
+                }
+                assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+                assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+                return;
+            }
+        };
+        PathResolver::set_data_root_override(Some(root));
+        let char_name = "Audio CAS fixture";
+        let message = ShardChatMessage {
+            message_id: "m".into(), sequence_number: 1, author_name: char_name.into(), is_user: false,
+            current_variant_id: "default".into(),
+            variants: vec![MessageVariant { variant_id: "default".into(), text: "old text".into(), ..Default::default() },
+                MessageVariant { variant_id: "regen_0".into(), text: "new text".into(), ..Default::default() }],
+            thought: None, emotion: None, timestamp: None, variables_state_before: None, extra: HashMap::new(),
+        };
+        let mut session = ShardChatSession::default();
+        session.chat_content.insert("m".into(), message);
+        let mut shard = CharacterShard::default();
+        shard.current_chat = "other".into();
+        shard.chats.insert("origin".into(), session.clone());
+        shard.chats.insert("other".into(), session);
+        StorageService::save_character_shard(char_name, shard).unwrap();
+
+        let write = |variant: &str, text: &str, audio: &[String], path: &str| {
+            StorageService::set_message_audio_if_current(char_name, "origin", "m", variant, text, audio, path.into()).unwrap()
+        };
+        assert!(write("default", "old text", &[], "first.wav"));
+        assert!(!write("default", "old text", &[], "stale.wav"));
+        assert!(!write("regen_0", "new text", &["first.wav".into()], "premature.wav"));
+
+        // Simulate a variant change committing before the delayed recording.
+        let mut shard = StorageService::get_character_shard(char_name).unwrap();
+        let message = shard.chats.get_mut("origin").unwrap().chat_content.get_mut("m").unwrap();
+        message.current_variant_id = "regen_0".into();
+        message.extra.remove("tts_audio");
+        StorageService::save_character_shard(char_name, shard).unwrap();
+        assert!(!write("default", "old text", &[], "late.wav"));
+        assert!(write("regen_0", "new text", &[], "new.wav"));
+
+        // An edit with the same variant ID also makes the old text stale.
+        StorageService::edit_chat_message(char_name, Some("origin"), "m", "edited").unwrap();
+        assert!(!write("regen_0", "new text", &["new.wav".into()], "late.wav"));
+        // Keep legacy setter behavior, but disallow replacing a newer recording.
+        StorageService::set_message_extra(char_name, Some("origin"), "m", "tts_audio", json!(["replacement.wav"])).unwrap();
+        assert!(!write("regen_0", "edited", &["new.wav".into()], "late.wav"));
+        let shard = StorageService::get_character_shard(char_name).unwrap();
+        assert_eq!(shard.chats["origin"].chat_content["m"].extra["tts_audio"], json!(["replacement.wav"]));
+        assert!(!shard.chats["other"].chat_content["m"].extra.contains_key("tts_audio"));
     }
 }

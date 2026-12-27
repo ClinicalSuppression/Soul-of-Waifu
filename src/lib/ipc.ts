@@ -302,6 +302,21 @@ export async function setMessageExtra(
 }
 
 
+export async function setMessageAudioIfCurrent(
+  charName: string,
+  chatId: string,
+  messageId: string,
+  expectedVariant: string,
+  expectedText: string,
+  expectedAudio: string[],
+  audioPath: string,
+): Promise<boolean> {
+  if (!isTauri()) return false;
+  return await invoke<boolean>('set_message_audio_if_current', {
+    charName, chatId, messageId, expectedVariant, expectedText, expectedAudio, audioPath,
+  });
+}
+
 export async function backfillMessageTimestamps(
   charName: string,
   chatId?: string,

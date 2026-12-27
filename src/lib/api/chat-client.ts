@@ -986,7 +986,7 @@ export async function fetchOpenAiSse(
       const rawCombined = state.speech;
       const textCalls = parseToolCalls(rawCombined);
       if (textCalls.length > 0) {
-        toolCalls = textCalls.map((c, i) => ({
+        toolCalls = textCalls.filter((c) => !c.parseError).map((c, i) => ({
           id: c.id || `call_${i}`,
           name: c.name,
           args_json: JSON.stringify(c.args || {}),
@@ -1361,7 +1361,7 @@ export async function fetchAnthropicSse(
     if (toolCalls.length === 0 && state.speech) {
       const textCalls = parseToolCalls(state.speech);
       if (textCalls.length > 0) {
-        toolCalls = textCalls.map((c, i) => ({
+        toolCalls = textCalls.filter((c) => !c.parseError).map((c, i) => ({
           id: c.id || `call_${i}`,
           name: c.name,
           args_json: JSON.stringify(c.args || {}),

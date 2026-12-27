@@ -947,6 +947,7 @@ export interface ParsedToolCall extends ToolCall {
   parseError?: string;
 
   hasArgs?: boolean;
+  incompleteXml?: true;
 }
 
 
@@ -957,13 +958,15 @@ export function parseToolCalls(text: string): ParsedToolCall[] {
 
   const xmlRe = /<tool_call\s*>/gi;
   let xmlMatch: RegExpExecArray | null;
+  let incompleteXml = false;
   while ((xmlMatch = xmlRe.exec(text)) !== null) {
     const close=findHiddenXmlClose(text,xmlRe.lastIndex,'tool_call');
     if(!close){
       // Final input with an unclosed JSON string or XML boundary is still a
       // malformed tool call; never reinterpret its hidden tail as normal text.
-      out.push({name:'unknown',args:{},parseError:'XML_BAD_JSON: incomplete or malformed tool call',hasArgs:true});
-      return out;
+      incompleteXml = true;
+      text = text.slice(0, xmlMatch.index);
+      break;
     }
     const raw=text.slice(xmlRe.lastIndex,close.start).trim();
     xmlRe.lastIndex=close.end;
@@ -1048,6 +1051,11 @@ export function parseToolCalls(text: string): ParsedToolCall[] {
       TOOL_TAG_HEAD_RE.lastIndex = i;
     }
     if (out.length >= 8) break;
+  }
+  if (incompleteXml) {
+    // Voice calls may report the diagnostic, while text adapters must not
+    // turn incomplete markup into a real tool request.
+    out.push({name:'unknown',args:{},parseError:'XML_BAD_JSON: incomplete or malformed tool call',hasArgs:true,incompleteXml:true});
   }
   return out;
 }

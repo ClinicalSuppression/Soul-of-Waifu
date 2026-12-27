@@ -2807,6 +2807,7 @@ class ChatStore {
     variantId?: string;
 
     persistAppend?: boolean;
+    liveVariantPersistence?: Promise<boolean>;
 
     removeOnEmptyAbort?: boolean;
 
@@ -3257,7 +3258,7 @@ class ChatStore {
       }
       live().isStreaming = false;
       if(liveOwner) {
-        void this.completeLiveTts(live(),liveOwner,sameOrigin);
+        void this.completeLiveTts(live(),liveOwner,sameOrigin,opts.liveVariantPersistence);
       }
       if (this.isCurrentTurn(epoch)) {
         this.isStreaming = false;
@@ -3486,23 +3487,41 @@ class ChatStore {
     }
   }
 
-  private async completeLiveTts(charMessage: ChatMessage,owner:LiveStreamOwner,sameOrigin:()=>boolean): Promise<void> {
+  private async completeLiveTts(charMessage: ChatMessage,owner:LiveStreamOwner,sameOrigin:()=>boolean,variantPersistence?:Promise<boolean>): Promise<void> {
+    const originChar = this.activeCharacter?.name || '';
+    const originChat = (charactersStore.activeShard as any)?.current_chat || 'default';
+    const charName = (charactersStore.activeShard as any)?.character_name || originChar;
+    const originalText = charMessage.text;
+    const originalVariant = charMessage.current_variant_id || 'default';
+    const originalAudio = charMessage.tts_audio;
+    const expectedAudio = [...(originalAudio || [])];
+    const sameAudio = () => charMessage.tts_audio === originalAudio &&
+      (charMessage.tts_audio || []).length === expectedAudio.length &&
+      (charMessage.tts_audio || []).every((path, i) => path === expectedAudio[i]);
+    const sameMessage = () =>
+      (this.activeCharacter?.name || '') === originChar &&
+      ((charactersStore.activeShard as any)?.current_chat || 'default') === originChat &&
+      this.messages.find((m) => m.id === charMessage.id) === charMessage &&
+      charMessage.text === originalText && (charMessage.current_variant_id || 'default') === originalVariant &&
+      !charMessage.isStreaming;
     try {
       const finished = await ttsStore.finishLiveStream({expectedId:owner.id,expectedEpoch:owner.epoch});
-      if(!sameOrigin())return;
       if(finished.status==='halted' || finished.status==='cancelled') return;
       const merged=finished.audioPath;
       if (merged) {
+        // A new turn in this chat need not invalidate the completed recording
+        // of an unchanged prior message. Never attach to a replacement variant.
+        if (variantPersistence && !await variantPersistence) return;
+        if (!charName || !sameMessage() || !sameAudio()) return;
+        if (!await charactersStore.attachLiveMessageAudioIfCurrent(
+          charName, originChat, charMessage.id, originalVariant, originalText, expectedAudio, merged,
+        )) return;
+        if (!sameMessage() || !sameAudio()) return;
         charMessage.tts_audio = [merged];
-        const charName = (charactersStore.activeShard as any)?.character_name || this.activeCharacter?.name || '';
-        if (charName) {
-          try {
-            await setMessageExtra(charName, charMessage.id, 'tts_audio', [merged]);
-          } catch {}
-        }
         try {
           const { readFileBase64 } = await import('../ipc');
           const b64 = await readFileBase64(merged, 24 * 1024 * 1024);
+          if (!sameMessage() || charMessage.tts_audio?.[0] !== merged) return;
           void broadcastWebBridgeEvent('audio', {
             data: b64,
             character: charName || charMessage.senderName,
@@ -3511,6 +3530,7 @@ class ChatStore {
         } catch {}
         return;
       }
+      if (!sameOrigin() || !sameMessage()) return;
       if (finished.played) {
         const text = this.ttsExpandMacros(charMessage.text || '');
         if (text) ttsStore.cacheText(charMessage.id, text);
@@ -4203,6 +4223,8 @@ class ChatStore {
     });
 
     const regenUserFiles = ((this.messages.find((m) => m.id === promptUserId)?.attachments || []) as ShardMessageAttachment[]);
+    let resolveVariantPersistence!: (ok:boolean) => void;
+    const liveVariantPersistence = new Promise<boolean>((resolve) => { resolveVariantPersistence = resolve; });
     const ok = await this.streamTurn({
       prompt,
       charMessage: msg,
@@ -4211,6 +4233,7 @@ class ChatStore {
       excludeUserId: promptUserId,
       variantId: newVariantId,
       persistAppend: false,
+      liveVariantPersistence,
       turnEpoch: regenEpoch,
       storedAttachments: regenUserFiles,
     });
@@ -4235,8 +4258,10 @@ class ChatStore {
         }
       }
       try {
-        await charactersStore.regenerateVariantInActiveShard(msgId, msg.text, msg.emotion, msg.thought);
+        const persistedId = await charactersStore.regenerateVariantInActiveShard(msgId, msg.text, msg.emotion, msg.thought);
+        resolveVariantPersistence(persistedId === newVariantId);
       } catch (err) {
+        resolveVariantPersistence(false);
         appLogger.warn('chat', `regenerate variant persist failed: ${shortErr(err)}`);
         sow_toast(i18n.t.chat.persistFailText, i18n.t.chat.persistFailTitle, 'warning', 5000);
       }
@@ -4264,6 +4289,7 @@ class ChatStore {
       msg.current_variant_id = typeof cur === 'string' ? 'default' : cur?.variant_id || 'default';
       msg.thought = typeof cur === 'string' ? undefined : (cur?.thought ?? stashedThought);
     }
+    resolveVariantPersistence(false);
   }
 
   async retryMessage(msgId: string) {
