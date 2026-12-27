@@ -233,3 +233,29 @@ test('JSON-string closing tags never reach mixed provider requests',async()=>{
  for(let n=0;n<parts.length;n++)await synth.call(ctx,parts[n],n,1);
  assert.deepEqual(requests.map(a=>[a[0],a[4].voice]),[['She nods.','amelia'],['Hello.','kitty']]);
 });
+
+test('malformed final XML tool input returns a parse error without leaking hidden tail',()=>{
+ const registry=fs.readFileSync(new URL('../src/lib/tools/registry.ts',import.meta.url),'utf8');
+ const a=registry.indexOf('export function parseToolCalls('),b=registry.indexOf('export function stripToolCalls(',a);
+ const js=ts.transpileModule(registry.slice(a,b).replace('export function','function'),{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.None}}).outputText;
+ const parse=new Function('findHiddenXmlClose','TOOL_TAG_HEAD_RE',js+'\nreturn parseToolCalls')(stream.findHiddenXmlClose,/\[TOOL:\s*([A-Za-z0-9_.-]+)\s*/g);
+ const malformed='<tool_call>{"name":"lookup","arguments":{"value":"oops}}</tool_call>';
+ const result=parse(malformed);
+ assert.equal(result.length,1);assert.match(result[0].parseError,/^XML_BAD_JSON/);
+ assert.equal(result[0].name,'unknown');
+ assert.equal(stream.stripToolXmlBlocks(malformed),'');
+});
+test('stale chat result and stale catch still cancel their specific captured owner',()=>{
+ const chat=fs.readFileSync(new URL('../src/lib/stores/chat.svelte.ts',import.meta.url),'utf8');
+ const resultStart=chat.indexOf('      clearPromptWait();\n',chat.indexOf("let result;",chat.indexOf('let liveOwner:LiveStreamOwner')));
+ const resultEnd=chat.indexOf('      const speech: string = result.text;',resultStart);
+ const resultBody=chat.slice(chat.lastIndexOf('      clearPromptWait();',resultEnd)+ '      clearPromptWait();'.length,resultEnd);
+ const catchEnd=chat.indexOf("      if (msg === 'ABORTED') {",resultEnd);
+ const catchStart=chat.lastIndexOf('    } catch (err: any) {',catchEnd)+'    } catch (err: any) {'.length;
+ const catchBody=chat.slice(catchStart,catchEnd);
+ const owner={id:'old',epoch:1},calls:any[]=[];
+ const ttsStore={cancelLiveStream:(o:any)=>calls.push(o)};
+ const run=(body:string)=>new Function('sameOrigin','liveOwner','ttsStore','err',body+'\nreturn true;')(()=>false,owner,ttsStore,new Error('ABORTED'));
+ assert.equal(run(resultBody),false);assert.deepEqual(calls,[owner]);
+ assert.equal(run(catchBody),false);assert.deepEqual(calls,[owner,owner]);
+});

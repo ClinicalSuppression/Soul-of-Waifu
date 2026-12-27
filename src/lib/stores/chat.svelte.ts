@@ -3088,7 +3088,10 @@ class ChatStore {
         throw err;
       }
       clearPromptWait();
-      if(!sameOrigin())return false;
+      if(!sameOrigin()){
+        if(liveOwner)ttsStore.cancelLiveStream(liveOwner);
+        return false;
+      }
       const speech: string = result.text;
       let thought: string = result.thought;
       const turnToolUses: ShardToolUse[] = (result.toolResults || []).map((r) => ({
@@ -3248,8 +3251,12 @@ class ChatStore {
           appLogger.warn('chat', `current_emotion persist failed: ${shortErr(e)}`);
         }
       }
+      if(!sameOrigin()){
+        if(liveOwner)ttsStore.cancelLiveStream(liveOwner);
+        return false;
+      }
       live().isStreaming = false;
-      if(liveOwner && sameOrigin()) {
+      if(liveOwner) {
         void this.completeLiveTts(live(),liveOwner,sameOrigin);
       }
       if (this.isCurrentTurn(epoch)) {
@@ -3266,11 +3273,11 @@ class ChatStore {
       });
       return true;
     } catch (err: any) {
-      if(!sameOrigin())return false;
-      const msg = String(err?.message || err);
       if (liveOwner) {
         try { ttsStore.cancelLiveStream(liveOwner); } catch {}
       }
+      if(!sameOrigin())return false;
+      const msg = String(err?.message || err);
       if (msg === 'ABORTED') {
         const cur = live();
         cur.isStreaming = false;

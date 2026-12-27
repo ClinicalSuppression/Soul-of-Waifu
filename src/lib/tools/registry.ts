@@ -959,7 +959,12 @@ export function parseToolCalls(text: string): ParsedToolCall[] {
   let xmlMatch: RegExpExecArray | null;
   while ((xmlMatch = xmlRe.exec(text)) !== null) {
     const close=findHiddenXmlClose(text,xmlRe.lastIndex,'tool_call');
-    if(!close)break;
+    if(!close){
+      // Final input with an unclosed JSON string or XML boundary is still a
+      // malformed tool call; never reinterpret its hidden tail as normal text.
+      out.push({name:'unknown',args:{},parseError:'XML_BAD_JSON: incomplete or malformed tool call',hasArgs:true});
+      return out;
+    }
     const raw=text.slice(xmlRe.lastIndex,close.start).trim();
     xmlRe.lastIndex=close.end;
     try {
