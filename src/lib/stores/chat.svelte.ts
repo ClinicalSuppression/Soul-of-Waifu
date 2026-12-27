@@ -47,7 +47,7 @@ import { branchChat, mutateVariables, isTauri, translateText, setMessageExtra, b
 import { updateAfterResponse as soulMemoryUpdateAfterResponse } from '../soul-memory-agent';
 import { i18n } from '../i18n/translations.svelte';
 import { FOLDER_ALL, FOLDER_FAVORITES, isCustomFolder, normalizeFolderName } from '../i18n/chat-folders';
-import { ttsStore, type LiveStreamOwner } from './tts.svelte';
+import { ttsStore, type LiveStreamOwner, type MixedAudioOwner } from './tts.svelte';
 import { buildSpeakParams } from '../utils/tts-model-registry';
 import { memoryStore } from './memory.svelte';
 import { sow_toast } from './toast.svelte';
@@ -3377,7 +3377,42 @@ class ChatStore {
   private lastAutoSummaryFailToast = 0;
 
 
-  private autoSpeakCharacter(charMessage: ChatMessage): void {
+  captureMixedAudioOwner(charMessage: ChatMessage, variantPersistence?: Promise<boolean>): MixedAudioOwner | undefined {
+    const originChar = this.activeCharacter?.name || '';
+    const shard = charactersStore.activeShard;
+    const originChat = shard?.current_chat || 'default';
+    const charName = shard?.character_name || originChar;
+    if (!charName) return undefined;
+    const messageId = charMessage.id;
+    const text = charMessage.text;
+    const variant = charMessage.current_variant_id || 'default';
+    let audioRef = charMessage.tts_audio;
+    let expectedAudio = [...(audioRef || [])];
+    const isCurrent = () => (this.activeCharacter?.name || '') === originChar &&
+      (charactersStore.activeShard?.character_name || originChar) === charName &&
+      (charactersStore.activeShard?.current_chat || 'default') === originChat &&
+      this.messages.find(m => m.id === messageId) === charMessage &&
+      !charMessage.isStreaming && charMessage.text === text &&
+      (charMessage.current_variant_id || 'default') === variant &&
+      charMessage.tts_audio === audioRef &&
+      (charMessage.tts_audio || []).length === expectedAudio.length &&
+      (charMessage.tts_audio || []).every((path, i) => path === expectedAudio[i]);
+    return {
+      characterName: charName,
+      isCurrent,
+      attach: async (path) => {
+        if (!isCurrent() || (variantPersistence && !await variantPersistence) || !isCurrent()) return false;
+        if (!await charactersStore.attachLiveMessageAudioIfCurrent(charName, originChat, messageId, variant, text, expectedAudio, path)) return false;
+        if (!isCurrent()) return false;
+        charMessage.tts_audio = [path];
+        audioRef = charMessage.tts_audio;
+        expectedAudio = [path];
+        return true;
+      },
+    };
+  }
+
+  private autoSpeakCharacter(charMessage: ChatMessage, variantPersistence?: Promise<boolean>): void {
     try {
       if ((settingsStore.system as any).ttsAutoSpeak === false) return;
       const shard: any = charactersStore.activeShard;
@@ -3406,6 +3441,7 @@ class ChatStore {
         langHint: translatorOn ? (targetLang === 'English' ? 'en-US' : 'ru-RU') : 'ru-RU',
         volume: shard?.tts_volume ?? (this.activeCharacter as any)?.tts_volume ?? 100,
         speak: buildSpeakParams(voiceOf, { allowDualVoice: true }),
+        mixedAudioOwner: this.captureMixedAudioOwner(charMessage, variantPersistence),
       }).then(async (entry) => {
         if (entry) {
           charMessage.tts_audio = [entry];
@@ -3539,7 +3575,7 @@ class ChatStore {
       const text = this.ttsExpandMacros(charMessage.text || '');
       if (text) {
         ttsStore.cacheText(charMessage.id, text);
-        this.autoSpeakCharacter(charMessage);
+        this.autoSpeakCharacter(charMessage, variantPersistence);
       }
     } catch (err) {
       appLogger.warn('chat', `live TTS finish failed: ${shortErr(err)}`);

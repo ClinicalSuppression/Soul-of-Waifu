@@ -651,6 +651,53 @@ mod dual_voice_tests {
         assert_eq!(cancelled,"TTS_CANCELLED");
     }
 
+    #[tokio::test]
+    async fn full_mixed_audio_never_overwrites_a_second_chat_recording() {
+        // The real native command and a local mock speech provider run in a
+        // child with a private synthetic data root, never the installed app.
+        const ROOT_ENV: &str = "SOW_FULL_MIXED_AUDIO_TEST_ROOT";
+        let root = match std::env::var_os(ROOT_ENV) {
+            Some(root) => std::path::PathBuf::from(root),
+            None => {
+                let parent = std::env::temp_dir();
+                let root = parent.join(format!("sow-full-mixed-audio-test-{}", uuid::Uuid::new_v4()));
+                std::fs::create_dir(&root).unwrap();
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "services::tts_cloud::dual_voice_tests::full_mixed_audio_never_overwrites_a_second_chat_recording", "--nocapture"])
+                    .env(ROOT_ENV,&root).output().unwrap();
+                if root.parent()==Some(parent.as_path()){std::fs::remove_dir_all(&root).unwrap();}
+                assert!(output.status.success(),"{}\n{}",String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));
+                assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+                return;
+            }
+        };
+        crate::services::path_resolver::PathResolver::set_data_root_override(Some(root));
+        let (url,thread)=mock_speech(8,None);
+        let extra=json!({"dual_voice_enabled":true,"narrator_voice":"amelia","response_format":"wav","base_url":url,"api_key":"local-test","model":"neutts-mini-1"});
+        let first=crate::commands::tts_stt::tts_speak("She smiles. \"Hello!\"".into(),"Test".into(),Some("same".into()),Some("Custom".into()),Some("kitty".into()),Some(extra.clone()),Some(true)).await.unwrap();
+        let first=first.audio_path.unwrap();
+        // Mark the first synthetic output so a second write to its path is observable.
+        std::fs::write(&first,b"first chat recording").unwrap();
+        let second=crate::commands::tts_stt::tts_speak("She laughs. \"Goodbye!\"".into(),"Test".into(),Some("same".into()),Some("Custom".into()),Some("kitty".into()),Some(extra.clone()),None).await.unwrap();
+        let second=second.audio_path.unwrap();
+        assert_ne!(first,second,"two chats sharing a logical ID must not share a full mixed recording cache path");
+        assert_eq!(std::fs::read(&first).unwrap(),b"first chat recording");
+        use crate::services::tts_stt::TtsSttService;
+        assert!(TtsSttService::matches_message_audio_file("same",std::path::Path::new(&first).file_name().unwrap().to_str().unwrap()));
+        assert!(TtsSttService::matches_message_audio_file("same",std::path::Path::new(&second).file_name().unwrap().to_str().unwrap()));
+        let preview=crate::commands::tts_stt::tts_speak("She smiles. \"Hello!\"".into(),"Test".into(),Some("preview_123".into()),Some("Custom".into()),Some("kitty".into()),Some(extra.clone()),Some(false)).await.unwrap();
+        assert!(preview.audio_path.unwrap().ends_with("/preview_123.wav"));
+        let mut stock=extra;
+        stock["dual_voice_enabled"]=json!(false);
+        for _ in 0..2 {
+            let ordinary=crate::commands::tts_stt::tts_speak("Hello!".into(),"Test".into(),Some("same".into()),Some("Custom".into()),Some("kitty".into()),Some(stock.clone()),Some(true)).await.unwrap();
+            assert!(ordinary.audio_path.unwrap().ends_with("/same.wav"));
+        }
+        assert_eq!(std::fs::read(&first).unwrap(),b"first chat recording");
+        assert!(std::path::Path::new(&second).is_file());
+        assert_eq!(thread.join().unwrap().len(),8);
+    }
+
     #[test]
     fn long_quote_is_split_only_after_voice_assignment() {
         let opts=tts_engine::ChunkOpts{limit:100,pause_ms:10,max_chunks:60};

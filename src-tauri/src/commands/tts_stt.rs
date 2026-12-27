@@ -21,6 +21,7 @@ pub async fn tts_speak(
     engine: Option<String>,
     voice: Option<String>,
     extra: Option<serde_json::Value>,
+    persist_audio: Option<bool>,
 ) -> Result<TtsSpeakResult, String> {
     let engine = TtsSttService::normalize_engine(
         &engine.unwrap_or_else(|| "Edge-TTS".to_string()),
@@ -59,19 +60,15 @@ pub async fn tts_speak(
         }
     };
     let mid = message_id.unwrap_or_else(|| "preview".to_string());
-    let out = TtsSttService::resolve_message_audio_path(&character_name, &mid);
-    if let Some(parent) = out.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("TTS_MKDIR: {}", e))?;
-    }
-    let target_path = out.clone();
+    let persisted_mixed = engine == "Custom" && extra["dual_voice_enabled"] == true && persist_audio.unwrap_or(true);
+    let target_mid = mid.clone();
     let sample_rate = if rate > 0 { rate as u32 } else { 22050 };
-    tokio::task::spawn_blocking(move || {
-        write_wav_pcm16(&target_path, &samples, sample_rate)
+    let out = tokio::task::spawn_blocking(move || {
+        write_full_message_audio(&character_name, &target_mid, persisted_mixed, &samples, sample_rate)
     })
     .await
-    .map_err(|e| format!("TTS_WRITE_TASK: {}", e))?
-    .map_err(|e| format!("TTS_WRITE_FAILED: {}", e))?;
-    if mid.starts_with("preview_") {
+    .map_err(|e| format!("TTS_WRITE_TASK: {}", e))??;
+    if !persisted_mixed && mid.starts_with("preview_") {
         if let Some(parent) = out.parent() {
             prune_preview_files(parent);
         }
@@ -281,9 +278,41 @@ pub async fn tts_concat_chunks(
         audio_path: Some(abs),
     })
 }
+fn write_full_message_audio(character_name: &str, mid: &str, persisted_mixed: bool, samples: &[f32], sample_rate: u32) -> Result<std::path::PathBuf, String> {
+    // Only persistent mixed full-message synthesis needs a private generation
+    // path. Ordinary speech and ephemeral call/preview paths remain unchanged.
+    if persisted_mixed {
+        for _ in 0..8 {
+            let generation = uuid::Uuid::new_v4().simple().to_string();
+            let out = TtsSttService::resolve_generation_audio_path(character_name, mid, Some(&generation[..10]))?;
+            if let Some(parent) = out.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| format!("TTS_MKDIR: {}", e))?;
+            }
+            match std::fs::File::options().write(true).create_new(true).open(&out) {
+                Ok(file) => {
+                    // Never truncate a sibling recording, even if a random
+                    // generation token collides with an existing filename.
+                    write_wav_pcm16_file(file, samples, sample_rate).map_err(|e| format!("TTS_WRITE_FAILED: {}", e))?;
+                    return Ok(out);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("TTS_WRITE_FAILED: {}", e)),
+            }
+        }
+        return Err("TTS_GENERATION_COLLISION".to_string());
+    }
+    let out = TtsSttService::resolve_message_audio_path(character_name, mid);
+    if let Some(parent) = out.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("TTS_MKDIR: {}", e))?;
+    }
+    write_wav_pcm16(&out, samples, sample_rate).map_err(|e| format!("TTS_WRITE_FAILED: {}", e))?;
+    Ok(out)
+}
 pub fn write_wav_pcm16(path: &std::path::Path, samples: &[f32], sample_rate: u32) -> std::io::Result<()> {
+    write_wav_pcm16_file(std::fs::File::create(path)?, samples, sample_rate)
+}
+fn write_wav_pcm16_file(mut file: std::fs::File, samples: &[f32], sample_rate: u32) -> std::io::Result<()> {
     use std::io::Write;
-    let mut file = std::fs::File::create(path)?;
     let num_samples = samples.len() as u32;
     let num_channels = 1u16;
     let bits_per_sample = 16u16;

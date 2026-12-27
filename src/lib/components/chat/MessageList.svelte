@@ -3,6 +3,7 @@
   import { charactersStore } from '../../stores/characters.svelte';
   import { settingsStore } from '../../stores/settings.svelte';
   import { ttsStore } from '../../stores/tts.svelte';
+  import type { ChatMessage } from '../../types/chat';
   import { dialogStore } from '../../stores/dialog.svelte';
   import { sow_toast } from '../../stores/toast.svelte';
   import { i18n } from '../../i18n/translations.svelte';
@@ -154,7 +155,7 @@
   function handleVariantChange(messageId: string, direction: -1 | 1) {
     chatStore.cycleVariant(messageId, direction);
   }
-  function speakOptsFor(msg: { text: string; senderName: string }) {
+  function speakOptsFor(msg: ChatMessage) {
     const shard: any = charactersStore.activeShard;
     const voiceOf = { ...(chatStore.activeCharacter as any), ...(shard || {}) };
     const spoken = resolveMacrosForDisplay(
@@ -176,6 +177,7 @@
         langHint: i18n.t.chatview.locale,
         volume: shard?.tts_volume ?? (chatStore.activeCharacter as any)?.tts_volume ?? 100,
         speak: buildSpeakParams(voiceOf, { allowDualVoice: true }),
+        mixedAudioOwner: chatStore.captureMixedAudioOwner(msg),
       },
     };
   }

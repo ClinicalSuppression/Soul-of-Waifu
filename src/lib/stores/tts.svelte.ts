@@ -138,6 +138,12 @@ function pickVoice(voiceType?: string, langHint = 'ru-RU'): SpeechSynthesisVoice
   }
 }
 
+export interface MixedAudioOwner {
+  characterName: string;
+  isCurrent: () => boolean;
+  attach: (audioPath: string) => Promise<boolean>;
+}
+
 export interface SpeakOpts {
   voiceType?: string;
   mode?: string;
@@ -149,6 +155,7 @@ export interface SpeakOpts {
   speak?: SpeakParams;
 
   persist?: boolean;
+  mixedAudioOwner?: MixedAudioOwner;
 }
 
 function clampVolume(v: unknown): number {
@@ -698,6 +705,9 @@ class TtsStore {
     const engine = opts.speak?.engine || 'Nothing';
     const requestExtra = dualVoiceForMode((opts.speak?.extra || {}) as Record<string, unknown>, mode);
     const dual = isDualVoice(engine, requestExtra, mode);
+    const persistentMixed = dual && opts.persist !== false;
+    const owner = persistentMixed ? opts.mixedAudioOwner : undefined;
+    if (persistentMixed && !owner?.isCurrent()) return null;
     // Sanitize before collapsing punctuation or parsing quotation roles: links and
     // tool payloads must never reach the provider in the mixed-voice path.
     let filtered = filterVoicingText(dual ? sanitizeMixedSpeech(rawText,true) : rawText, mode, opts.customRegex);
@@ -737,18 +747,26 @@ class TtsStore {
       appLogger.info('tts', `Speak started (engine ${engine}, voice ${voiceName}, ${filtered.length} chars).`);
       this.synthesizingMessageId = messageId;
       try {
-        const res = await ttsSpeak(filtered, charName, messageId, {
+        const res = await ttsSpeak(filtered, owner?.characterName || charName, messageId, {
           engine,
           voice: voiceForSpeechRequest(engine, opts.speak?.voice, opts.voiceType, dual),
           extra: requestExtra,
-        });
+        }, dual ? persistentMixed : undefined);
         if (myEpoch !== this.speakEpoch) {
           if (this.synthesizingMessageId === messageId) this.synthesizingMessageId = null;
           return null;
         }
         const wav = res?.audio_path;
         if (res?.success && wav) {
-          if (opts.persist !== false) {
+          if (owner) {
+            // Never attach to whatever chat happens to be selected when the
+            // provider returns. An accepted native CAS may outlive navigation;
+            // its recording stays valid even when we cannot play it here.
+            if (!owner.isCurrent() || !await owner.attach(wav) || !owner.isCurrent()) {
+              if (myEpoch === this.speakEpoch) this.synthesizingMessageId = null;
+              return null;
+            }
+          } else if (opts.persist !== false) {
             try {
               await setMessageExtra(charName, messageId, 'tts_audio', [wav]);
             } catch {}
@@ -759,7 +777,7 @@ class TtsStore {
           }
           this.synthesizingMessageId = null;
           const played = await this.playFile(messageId, wav, volume);
-          return played ? wav : null;
+          return played && (!owner || owner.isCurrent()) ? wav : null;
         }
         const failMsg = res?.message || 'empty response';
         console.warn('[TtsStore] backend synthesis failed:', failMsg);

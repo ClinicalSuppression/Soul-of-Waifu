@@ -710,6 +710,7 @@ export async function ttsSpeak(
   characterName: string,
   messageId?: string,
   params: TtsSpeakParams = {},
+  persistAudio?: boolean,
 ): Promise<{ success: boolean; message?: string; audio_path?: string }> {
   if (!isTauri()) {
     throw new Error(
@@ -720,6 +721,7 @@ export async function ttsSpeak(
     text,
     characterName,
     messageId,
+    persistAudio,
     engine: params.engine || 'Edge-TTS',
     voice: params.voice || '',
     extra: params.extra || {},

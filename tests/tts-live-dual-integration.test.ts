@@ -926,3 +926,79 @@ test('actual chat imports retain audio paths independently of logical message ID
  assert.deepEqual(saves[1].chats[nestedId].chat_content['different-nested'],importedNested);
  assert.equal(saves[1].chats.origin.chat_content.original.tts_audio[0],recording);
 });
+
+test('full mixed synthesis does not attach or play into a newly selected chat',async()=>{
+ let resolve!:(x:any)=>void; const pending=new Promise<any>(r=>{resolve=r});
+ let current=true,legacyWrites=0,attached=0,playbacks=0;const requests:any[]=[];
+ const speak=method<Function>('  async speakMessage(','  async replayMessage(',{
+  ...dual,...stream,filterVoicingText:(s:string)=>s,splitTtsChunks:()=>[],clampVolume:()=>100,
+  isTauri:()=>true,ttsSpeak:(...args:any[])=>{requests.push(args);return pending},setMessageExtra:async()=>{legacyWrites++},appLogger:{info(){}},console:{warn(){}}
+ });
+ const ctx={speakEpoch:0,browserEpoch:0,cancelLiveStream(){},cacheText(){},stopAudio(){},synthesizingMessageId:null,toastBackendError(){},playFile:async()=>{playbacks++;return true}};
+ const owner={characterName:'origin-character',isCurrent:()=>current,attach:async()=>{attached++;return true}};
+ const run=speak.call(ctx,'sender-display-name','shared-id','She smiles. "Hello!"',{...opts,mixedAudioOwner:owner});
+ current=false;resolve({success:true,audio_path:'synthetic-mixed.wav'});
+ assert.equal(await run,null);assert.equal(legacyWrites,0);assert.equal(attached,0);assert.equal(playbacks,0);
+ assert.equal(requests[0][1],'origin-character');
+});
+
+test('full mixed caller captures exact message and uses the existing guarded shard attachment',async()=>{
+ const chat=fs.readFileSync(new URL('../src/lib/stores/chat.svelte.ts',import.meta.url),'utf8');
+ const a=chat.indexOf('  captureMixedAudioOwner('),b=chat.indexOf('  private autoSpeakCharacter(',a);
+ const js=ts.transpileModule(chat.slice(a,b).trim().replace(/^captureMixedAudioOwner\(/,'function captureMixedAudioOwner('),{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.None}}).outputText;
+ for(const scenario of ['same message','new turn','different chat','different character','replacement','changed variant','changed text','changed audio','mutated audio','streaming','change during CAS','variant persistence wait','variant rejected']){
+  const message={id:'same',text:'Original.',current_variant_id:'default',tts_audio:['old.wav'],isStreaming:false};
+  const ctx={activeCharacter:{name:'Display'},messages:[message]};
+  const shard={character_name:'Stored character',current_chat:'origin'};
+  const calls:any[]=[];let release!:(x:boolean)=>void;
+  const pending=new Promise<boolean>(r=>{release=r});
+  const charactersStore={activeShard:shard,attachLiveMessageAudioIfCurrent:async(...args:any[])=>{calls.push(args);return scenario==='change during CAS'?pending:true}};
+  const capture=new Function('charactersStore',js+'\nreturn captureMixedAudioOwner')(charactersStore);
+  let releaseVariant!:(x:boolean)=>void;const variantPersistence=new Promise<boolean>(r=>{releaseVariant=r});
+  const owner=capture.call(ctx,message,scenario.startsWith('variant ')?variantPersistence:undefined);
+  assert.equal(owner.characterName,'Stored character');
+  if(scenario==='new turn')ctx.messages.push({...message,id:'new'});
+  if(scenario==='different chat')shard.current_chat='other';
+  if(scenario==='different character')ctx.activeCharacter={name:'Other'};
+  if(scenario==='replacement')ctx.messages=[{...message}];
+  if(scenario==='changed variant')message.current_variant_id='regen_0';
+  if(scenario==='changed text')message.text='Changed.';
+  if(scenario==='changed audio')message.tts_audio=['new.wav'];
+  if(scenario==='mutated audio')message.tts_audio.push('new.wav');
+  if(scenario==='streaming')message.isStreaming=true;
+  const attach=owner.attach('fresh-mixed.wav');
+  if(scenario==='change during CAS'){assert.equal(calls.length,1);shard.current_chat='other';release(true);}
+  if(scenario.startsWith('variant ')){assert.equal(calls.length,0,'wait for persisted variant');releaseVariant(scenario==='variant persistence wait');}
+  const accepted=['same message','new turn','variant persistence wait'].includes(scenario);
+  assert.equal(await attach,accepted,scenario);
+  assert.equal(calls.length,accepted||scenario==='change during CAS'?1:0,scenario);
+  if(accepted){
+   assert.deepEqual(calls[0],['Stored character','origin','same','default','Original.',['old.wav'],'fresh-mixed.wav']);
+   assert.deepEqual(message.tts_audio,['fresh-mixed.wav']);assert.equal(owner.isCurrent(),true);
+  }else{assert.notDeepEqual(message.tts_audio,['fresh-mixed.wav']);}
+ }
+});
+
+test('full mixed same-message playback persists via owner; ephemeral and single voice keep their flow',async()=>{
+ for(const scenario of ['persistent mixed','nonpersistent mixed','ordinary','newer audio during play','rejected attachment','missing owner']){
+  let current=true,legacyWrites=0,attached=0,playbacks=0;const requests:any[]=[];
+  const speak=method<Function>('  async speakMessage(','  async replayMessage(',{
+   ...dual,...stream,filterVoicingText:(s:string)=>s,splitTtsChunks:()=>[],clampVolume:()=>100,
+   isTauri:()=>true,ttsSpeak:async(...args:any[])=>{requests.push(args);return {success:true,audio_path:'fresh.wav'}},setMessageExtra:async()=>{legacyWrites++},appLogger:{info(){}},console:{warn(){}}
+  });
+  const ctx={speakEpoch:0,browserEpoch:0,cancelLiveStream(){},cacheText(){},stopAudio(){},synthesizingMessageId:null,toastBackendError(){},playFile:async()=>{playbacks++;if(scenario==='newer audio during play')current=false;return true}};
+  const owner={characterName:'Stored character',isCurrent:()=>current,attach:async()=>{attached++;return scenario!=='rejected attachment'}};
+  const options=scenario==='ordinary'?{...opts,speak:{engine:'Custom',voice:'kitty',extra:{}},mixedAudioOwner:owner}:scenario==='nonpersistent mixed'?{...opts,persist:false}:scenario==='missing owner'?opts:{...opts,mixedAudioOwner:owner};
+  const result=await speak.call(ctx,'Display','same','She smiles. "Hello!"',options);
+  const shouldPlay=!['rejected attachment','missing owner'].includes(scenario);
+  assert.equal(playbacks,shouldPlay?1:0,scenario);
+  assert.equal(result,shouldPlay&&scenario!=='newer audio during play'?'fresh.wav':null,scenario);
+  assert.equal(legacyWrites,scenario==='ordinary'?1:0,scenario);
+  assert.equal(attached,['persistent mixed','newer audio during play','rejected attachment'].includes(scenario)?1:0,scenario);
+  if(scenario==='missing owner')assert.equal(requests.length,0);
+  else {
+    assert.equal(requests[0][1],['persistent mixed','newer audio during play','rejected attachment'].includes(scenario)?'Stored character':'Display',scenario);
+    assert.equal(requests[0][4],scenario==='ordinary'?undefined:scenario!=='nonpersistent mixed',scenario);
+  }
+ }
+});
