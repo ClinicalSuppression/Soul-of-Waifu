@@ -12,6 +12,7 @@ import type { SpeakParams } from '../utils/tts-model-registry';
 import { dualVoiceForMode, isDualVoice, sanitizeVoiceMarkup, voiceForSpeechRequest, permitsBrowserFallback, prepareBoundedVoiceText } from '../utils/tts-dual-voice';
 import { planLiveDualVoice, reconcileLiveDualVoice, routeLiveVoice, sanitizeMixedSpeech, LIVE_DUAL_VOICE_MAX_CHARS, type LiveVoiceRole, type LiveVoiceSegment } from '../utils/tts-live-dual-voice';
 type LiveQueueItem = { text:string; role?:LiveVoiceRole };
+export type LiveStreamOwner={id:string;epoch:number};
 export type LiveStreamResult={status:'completed'|'empty'|'cancelled'|'halted';audioPath:string|null;played:boolean};
 export type TtsVoicingMode =
   | 'Voice Everything'
@@ -846,6 +847,9 @@ class TtsStore {
   }
 
   ownsLiveStream(id:string): boolean { return this.liveMessageId === id; }
+  captureLiveOwner(id:string):LiveStreamOwner|null {
+    return this.liveMessageId===id ? {id,epoch:this.liveEpoch} : null;
+  }
 
   hasLiveAudio(): boolean {
     return this.livePlayDone > 0;
@@ -858,8 +862,8 @@ class TtsStore {
     return sanitizeMixedSpeech(expanded,final);
   }
 
-  beginLiveRound(expectedId:string):void {
-    if(!this.liveDual || this.liveClosed || this.liveMessageId!==expectedId || this.liveDualHalted) return;
+  beginLiveRound(expectedId:string, expectedEpoch?:number):void {
+    if(!this.liveDual || this.liveClosed || this.liveMessageId!==expectedId || (expectedEpoch!==undefined && expectedEpoch!==this.liveEpoch) || this.liveDualHalted) return;
     // Prior accepted phrases remain ordered in the same queue. Do not
     // finalize an ambiguous tool-round tail or reset the per-reply cap.
     this.liveDualSource='';
@@ -867,8 +871,8 @@ class TtsStore {
     this.liveDualEmitted=[];
   }
 
-  pushLiveText(full: string): void {
-    if (!this.liveMessageId || this.liveClosed) return;
+  pushLiveText(full: string, owner?:LiveStreamOwner): void {
+    if (!this.liveMessageId || this.liveClosed || (owner && (owner.id!==this.liveMessageId || owner.epoch!==this.liveEpoch))) return;
     if (this.liveDual) {
       if(this.liveDualHalted) return;
       this.liveDualSource=full||'';
@@ -1081,10 +1085,10 @@ class TtsStore {
     }
   }
 
-  async finishLiveStream(options: { concat?: boolean; expectedId?:string } = {}): Promise<LiveStreamResult> {
+  async finishLiveStream(options: { concat?: boolean; expectedId?:string; expectedEpoch?:number } = {}): Promise<LiveStreamResult> {
     const cancelled:LiveStreamResult={status:'cancelled',audioPath:null,played:false};
     const id = this.liveMessageId;
-    if (!id || (options.expectedId && options.expectedId!==id)) return cancelled;
+    if (!id || (options.expectedId && options.expectedId!==id) || (options.expectedEpoch!==undefined && options.expectedEpoch!==this.liveEpoch)) return cancelled;
     const epoch = this.liveEpoch;
     const charName = this.liveCharName;
     const storageId=this.liveStorageId||id;
@@ -1150,8 +1154,8 @@ class TtsStore {
     return {status:halted?'halted':(merged||played?'completed':'empty'),audioPath:halted?null:merged,played};
   }
 
-  cancelLiveStream(): void {
-    if (!this.liveMessageId) return;
+  cancelLiveStream(owner?:LiveStreamOwner): void {
+    if (!this.liveMessageId || (owner && (owner.id!==this.liveMessageId || owner.epoch!==this.liveEpoch))) return;
     const charName = this.liveCharName;
     const messageId = this.liveMessageId;
     void ttsDeleteMessageAudio(charName, this.liveStorageId||messageId).catch(() => {});

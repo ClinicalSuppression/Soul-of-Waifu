@@ -101,6 +101,51 @@ export function dualVoiceFormattingBlocks(config: {current_text_to_speech?:unkno
 const HIDDEN_TAGS = new Set(['think','thinking','reasoning','analysis','scratchpad','scratch_pad','scratch-pad','thought','thoughts','reason','reflect','reflection','monologue','inner_monologue','inner-monologue','chain_of_thought','chain-of-thought','cot','longcat_think','state_update','update_state','state-update','update-state','tool_call','function_call','tool_result','scenario_proposal']);
 const tagFamily=(tag:string)=>['state_update','update_state','state-update','update-state'].includes(tag)?'state_update':tag;
 
+const JSON_HIDDEN_TAGS=new Set(['tool_call','function_call','tool_result','state_update','scenario_proposal']);
+/** Structural XML end, respecting nested hidden tags and escaped JSON strings. */
+export function findHiddenXmlClose(text:string, contentStart:number, opener:string):{start:number;end:number}|null {
+  const stack=[tagFamily(opener.toLowerCase())];
+  const tags=/<\s*(\/?)\s*([a-z_-]+)(?=[\s/>])[^>]*>/iy;
+  let quoted=false,escaped=false;
+  for(let i=contentStart;i<text.length;i++){
+    const c=text[i];
+    if(JSON_HIDDEN_TAGS.has(stack[stack.length-1])){
+      if(quoted){
+        if(escaped){escaped=false;continue;}
+        if(c==='\\'){escaped=true;continue;}
+        if(c==='"')quoted=false;
+        continue;
+      }
+      if(c==='"'){quoted=true;continue;}
+    }
+    if(c!=='<')continue;
+    tags.lastIndex=i;const match=tags.exec(text);
+    if(!match)continue;
+    const name=match[2].toLowerCase();
+    if(!HIDDEN_TAGS.has(name))continue;
+    const family=tagFamily(name);
+    if(match[1]){
+      if(stack[stack.length-1]===family)stack.pop();
+      if(!stack.length)return {start:i,end:tags.lastIndex};
+    } else if(!/\/\s*>$/.test(match[0]))stack.push(family);
+    i=tags.lastIndex-1;
+  }
+  return null;
+}
+
+export function stripToolXmlBlocks(text:string):string {
+  const opens=/<tool_call\s*>/gi;
+  let out='',cursor=0,match:RegExpExecArray|null;
+  while((match=opens.exec(text))){
+    out+=text.slice(cursor,match.index);
+    const close=findHiddenXmlClose(text,opens.lastIndex,'tool_call');
+    if(!close)return out;
+    cursor=close.end;
+    opens.lastIndex=cursor;
+  }
+  return out+text.slice(cursor);
+}
+
 /** Find a balanced bracket/parenthesis boundary with escapes; JSON tool
  * arguments use double-quoted strings, while Markdown labels do not. */
 function balancedClose(text:string, start:number, open:string, close:string, json=false):number {
@@ -176,21 +221,9 @@ export function sanitizeMixedSpeech(text:string, final:boolean, depth=0):string 
         const firstEnd=text.indexOf('>',i+head[0].length);
         if(firstEnd<0) break;
         if(head[1] || /\/\s*>$/.test(text.slice(i,firstEnd+1))){out+=' ';i=firstEnd+1;continue;}
-        const stack=[tagFamily(head[2].toLowerCase())];
-        const tags=/<\s*(\/?)\s*([a-z_-]+)(?=[\s/>])[^>]*>/gi;
-        tags.lastIndex=firstEnd+1;
-        let match:RegExpExecArray|null, end=-1;
-        while((match=tags.exec(text))){
-          const name=match[2].toLowerCase();
-          if(!HIDDEN_TAGS.has(name)) continue;
-          const family=tagFamily(name);
-          if(match[1]){
-            if(stack.at(-1)===family)stack.pop();
-            if(!stack.length){end=tags.lastIndex;break;}
-          } else if(!/\/\s*>$/.test(match[0])) stack.push(family);
-        }
-        if(end<0)break;
-        out+=' ';i=end;continue;
+        const close=findHiddenXmlClose(text,firstEnd+1,head[2]);
+        if(!close)break;
+        out+=' ';i=close.end;continue;
       }
     }
     if(text[i]==='['){

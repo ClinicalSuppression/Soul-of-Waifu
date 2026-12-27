@@ -219,7 +219,7 @@ pub async fn tts_concat_chunks(
     count: u32,
     pause_ms: Option<u64>,
 ) -> Result<TtsSpeakResult, String> {
-    let mid = message_id.trim().to_string();
+    let mid = if message_id.starts_with("sow-mix-v1-") { message_id } else { message_id.trim().to_string() };
     if mid.is_empty() {
         return Err("TTS_NO_CHUNKS".to_string());
     }
@@ -630,9 +630,7 @@ pub fn tts_delete_character_audio(character_name: String) -> Result<(), String> 
 #[tauri::command]
 pub fn tts_delete_message_audio(character_name: String, message_id: String) -> Result<(), String> {
     let base = TtsSttService::resolve_message_audio_path(&character_name, &message_id);
-    if base.is_file() {
-        let _ = std::fs::remove_file(&base);
-    }
+    // Apply the same namespace matcher to both merged recordings and chunks.
     if let Some(parent) = base.parent() {
         if let Ok(entries) = std::fs::read_dir(parent) {
             for entry in entries.flatten() {

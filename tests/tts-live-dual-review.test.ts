@@ -54,3 +54,16 @@ test('special opener detection does not normalize a whole suffix at each delimit
  try{assert.equal(sanitizeMixedSpeech(raw,false),raw);assert.equal(sanitizeMixedSpeech(raw,true),raw)}finally{String.prototype.toLowerCase=lower}
  assert.ok(scanned<raw.length*20,'normalized '+scanned+' characters for '+raw.length+' input');
 });
+
+test('a JSON-string XML closer cannot expose tool arguments at any streamed prefix',()=>{
+ const raw='<tool_call>{"name":"lookup","arguments":{"value":"literal </tool_call> SECRET_MARKER is hidden. More text."}}</tool_call> Visible.';
+ for(let i=1;i<=raw.length;i++){
+  const projected=sanitizeMixedSpeech(raw.slice(0,i),false);
+  assert.doesNotMatch(projected,/SECRET_MARKER|More text/);
+ }
+ assert.equal(sanitizeMixedSpeech(raw,true).trim(),'Visible.');
+ const escaped='<tool_call>'+JSON.stringify({value:'escaped " literal </tool_call> SECRET_MARKER.'})+'</tool_call> Visible.';
+ assert.equal(sanitizeMixedSpeech(escaped,true).trim(),'Visible.');
+ const incomplete=raw.slice(0,raw.lastIndexOf('</tool_call>'));
+ assert.doesNotMatch(sanitizeMixedSpeech(incomplete,true),/SECRET_MARKER|More text/);
+});

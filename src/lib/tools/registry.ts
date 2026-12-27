@@ -4,6 +4,7 @@ import { i18n } from '../i18n/translations.svelte';
 import { osFamily } from '../utils/platform';
 import { isPlatformUnsupported, platformUnsupportedMessage } from '../utils/platform-errors';
 import { appLogger } from '../utils/logger';
+import { findHiddenXmlClose, stripToolXmlBlocks } from '../utils/tts-live-dual-voice';
 const TOOL_OS_EXAMPLES = (() => {
   const os = osFamily();
   if (os === 'macos') return { terminate: 'Safari', open: 'Finder', target: 'an image name like Safari' };
@@ -954,10 +955,13 @@ export function parseToolCalls(text: string): ParsedToolCall[] {
   if (!text) return out;
 
 
-  const xmlRe = /<tool_call>\s*([\s\S]*?)\s*<\/tool_call>/gi;
+  const xmlRe = /<tool_call\s*>/gi;
   let xmlMatch: RegExpExecArray | null;
   while ((xmlMatch = xmlRe.exec(text)) !== null) {
-    const raw = xmlMatch[1].trim();
+    const close=findHiddenXmlClose(text,xmlRe.lastIndex,'tool_call');
+    if(!close)break;
+    const raw=text.slice(xmlRe.lastIndex,close.start).trim();
+    xmlRe.lastIndex=close.end;
     try {
       const obj = JSON.parse(raw);
       const name = obj.name || obj.tool || obj.tool_name || obj.function?.name;
@@ -1046,8 +1050,7 @@ export function parseToolCalls(text: string): ParsedToolCall[] {
 
 export function stripToolCalls(text: string): string {
   if (!text) return text;
-  let clean = text
-    .replace(/<tool_call>[\s\S]*?<\/tool_call>/gi, '')
+  let clean = stripToolXmlBlocks(text)
     .replace(/```(?:tool_call)\s*[\s\S]*?```/gi, '');
 
   let out = '';

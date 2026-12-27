@@ -47,7 +47,7 @@ import { branchChat, mutateVariables, isTauri, translateText, setMessageExtra, b
 import { updateAfterResponse as soulMemoryUpdateAfterResponse } from '../soul-memory-agent';
 import { i18n } from '../i18n/translations.svelte';
 import { FOLDER_ALL, FOLDER_FAVORITES, isCustomFolder, normalizeFolderName } from '../i18n/chat-folders';
-import { ttsStore } from './tts.svelte';
+import { ttsStore, type LiveStreamOwner } from './tts.svelte';
 import { buildSpeakParams } from '../utils/tts-model-registry';
 import { memoryStore } from './memory.svelte';
 import { sow_toast } from './toast.svelte';
@@ -2831,6 +2831,7 @@ class ChatStore {
     };
     let snapForPersist: Record<string, any> | undefined;
     let liveTts = false;
+    let liveOwner:LiveStreamOwner|null=null;
     try {
       const modules: any = (settingsStore as any).modules;
       const regenerate = opts.persistAppend === false;
@@ -2972,7 +2973,9 @@ class ChatStore {
           live().text = '';
         }
       }
+      if(!sameOrigin())return false;
       liveTts = this.startLiveTts(live());
+      if(liveTts)liveOwner=ttsStore.captureLiveOwner(charMessage.id);
       const writeText = (full: string) => {
         const display = stripPartialStateTag(full);
         const target = live();
@@ -2994,7 +2997,7 @@ class ChatStore {
 
       const promptWaitText = i18n.t.chat.promptProcessing;
       let promptWaitTimer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
-        if (!(live().text || '').trim()) live().text = promptWaitText;
+        if (sameOrigin() && !(live().text || '').trim()) live().text = promptWaitText;
       }, 5000);
       const clearPromptWait = () => {
         if (promptWaitTimer) {
@@ -3010,11 +3013,12 @@ class ChatStore {
           {
             sessionId,
             signal: this.streamAbortController?.signal,
-            onRoundStart: () => { if(liveTts) ttsStore.beginLiveRound(live().id); },
+            onRoundStart: () => { if(liveOwner && sameOrigin()) ttsStore.beginLiveRound(liveOwner.id,liveOwner.epoch); },
             onText: (delta, full) => {
+              if(!sameOrigin())return;
               clearPromptWait();
               writeText(full);
-              if (liveTts) ttsStore.pushLiveText(full);
+              if (liveOwner) ttsStore.pushLiveText(full,liveOwner);
               void broadcastWebBridgeEvent('chunk', {
                 character: char.name,
                 id: live().id,
@@ -3022,6 +3026,7 @@ class ChatStore {
               });
             },
             onThought: (_delta, full) => {
+              if(!sameOrigin())return;
               const target = live();
               target.thought = full;
               if (opts.variantId !== undefined && Array.isArray(target.variants)) {
@@ -3079,10 +3084,11 @@ class ChatStore {
         );
       } catch (err) {
         clearPromptWait();
-        if ((live().text || '') === promptWaitText) live().text = '';
+        if (sameOrigin() && (live().text || '') === promptWaitText) live().text = '';
         throw err;
       }
       clearPromptWait();
+      if(!sameOrigin())return false;
       const speech: string = result.text;
       let thought: string = result.thought;
       const turnToolUses: ShardToolUse[] = (result.toolResults || []).map((r) => ({
@@ -3243,8 +3249,8 @@ class ChatStore {
         }
       }
       live().isStreaming = false;
-      if (liveTts) {
-        void this.completeLiveTts(live());
+      if(liveOwner && sameOrigin()) {
+        void this.completeLiveTts(live(),liveOwner,sameOrigin);
       }
       if (this.isCurrentTurn(epoch)) {
         this.isStreaming = false;
@@ -3260,9 +3266,10 @@ class ChatStore {
       });
       return true;
     } catch (err: any) {
+      if(!sameOrigin())return false;
       const msg = String(err?.message || err);
-      if (liveTts) {
-        try { ttsStore.cancelLiveStream(); } catch {}
+      if (liveOwner) {
+        try { ttsStore.cancelLiveStream(liveOwner); } catch {}
       }
       if (msg === 'ABORTED') {
         const cur = live();
@@ -3472,9 +3479,10 @@ class ChatStore {
     }
   }
 
-  private async completeLiveTts(charMessage: ChatMessage): Promise<void> {
+  private async completeLiveTts(charMessage: ChatMessage,owner:LiveStreamOwner,sameOrigin:()=>boolean): Promise<void> {
     try {
-      const finished = await ttsStore.finishLiveStream({expectedId:charMessage.id});
+      const finished = await ttsStore.finishLiveStream({expectedId:owner.id,expectedEpoch:owner.epoch});
+      if(!sameOrigin())return;
       if(finished.status==='halted' || finished.status==='cancelled') return;
       const merged=finished.audioPath;
       if (merged) {

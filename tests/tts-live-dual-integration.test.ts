@@ -184,3 +184,52 @@ test('an empty second tool round never re-emits the first round speech',async()=
  const result=await run([],{}, {onText:(_d:string,f:string)=>said.push(f)},{enabledTools:['check'],maxIterations:2,execute:async()=>({ok:true})});
  assert.equal(round,2);assert.equal(said.filter(x=>x==='Checking.').length,1);assert.notEqual(result.text,'Checking.');
 });
+
+test('late text and cancellation for a superseded generation cannot touch a replacement',()=>{
+ const push=method<Function>('  pushLiveText(','  private flushLivePending(',{...stream});
+ const cancel=method<Function>('  cancelLiveStream(','  async invalidateMessageAudio(',{ttsDeleteMessageAudio:async()=>{}});
+ let flushed=0,stopped=0;
+ const ctx={liveMessageId:'same',liveEpoch:8,liveClosed:false,liveDual:true,liveDualHalted:false,liveDualSource:'B',liveStorageId:'B',liveCharName:'Test',liveSynthQueue:['B'],liveReadyQueue:['B'],streamedMessageIds:new Set(['same']),projectMixedLive:(s:string)=>s,flushLivePending(){flushed++},releasePcm(){stopped++},stopAudio(){stopped++}};
+ const old={id:'same',epoch:7};
+ push.call(ctx,'A',old);
+ cancel.call(ctx,old);
+ assert.equal(ctx.liveMessageId,'same');assert.equal(ctx.liveDualSource,'B');
+ assert.equal(flushed,0);assert.equal(stopped,0);assert.deepEqual(ctx.liveSynthQueue,['B']);
+ push.call(ctx,'B more',{id:'same',epoch:8});assert.equal(flushed,1);
+ cancel.call(ctx,{id:'same',epoch:8});
+ assert.equal(ctx.liveMessageId,null);assert.equal(stopped,2);
+
+});
+
+test('late finalization and round starts are rejected for a replacement with the same message ID',async()=>{
+ const finish=method<Function>('  async finishLiveStream(','  cancelLiveStream(',{});
+ const round=method<Function>('  beginLiveRound(','  pushLiveText(',{});
+ const ctx={liveMessageId:'same',liveEpoch:8,liveDual:true,liveClosed:false,liveDualHalted:false,liveRaw:'B',liveDualSource:'B',liveDualEmitted:['B']};
+ assert.equal((await finish.call(ctx,{expectedId:'same',expectedEpoch:7})).status,'cancelled');
+ round.call(ctx,'same',7);assert.equal(ctx.liveRaw,'B');assert.deepEqual(ctx.liveDualEmitted,['B']);
+ round.call(ctx,'same',8);assert.equal(ctx.liveRaw,'');
+});
+test('tool fallback stripping and named XML tool parsing share the structural boundary',()=>{
+ const registry=fs.readFileSync(new URL('../src/lib/tools/registry.ts',import.meta.url),'utf8');
+ const a=registry.indexOf('export function parseToolCalls('),b=registry.indexOf('export function stripToolCalls(',a);
+ assert.ok(a>=0&&b>a);
+ const js=ts.transpileModule(registry.slice(a,b).replace('export function','function'),{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.None}}).outputText;
+ const parse=new Function('findHiddenXmlClose','TOOL_TAG_HEAD_RE',js+'\nreturn parseToolCalls')(stream.findHiddenXmlClose,/\[TOOL:\s*([A-Za-z0-9_.-]+)\s*/g);
+ const args={value:'escaped " literal </tool_call> SECRET_MARKER.'};
+ const raw='<tool_call>'+JSON.stringify({name:'lookup',arguments:args})+'</tool_call> Visible.';
+ assert.deepEqual(parse(raw),[{name:'lookup',args,hasArgs:true}]);
+ assert.equal(stream.stripToolXmlBlocks(raw).trim(),'Visible.');
+ assert.equal(stream.stripToolXmlBlocks(raw.slice(0,raw.lastIndexOf('</tool_call>'))),'');
+});
+
+test('JSON-string closing tags never reach mixed provider requests',async()=>{
+ const project=method<Function>('  private projectMixedLive(','  beginLiveRound(',{...stream});
+ const synth=method<Function>('  private async synthesizeLiveSegment(','  async finishLiveStream(',{...dual,...stream,ttsSpeakChunk:async(...a:any[])=>{requests.push(a);return{success:true,audio_path:'neutral.wav'}},appLogger:{info(){},warn(){}}});
+ const requests:any[]=[];
+ const raw='<tool_call>'+JSON.stringify({name:'lookup',arguments:{value:'literal </tool_call> SECRET_MARKER. More hidden.'}})+'</tool_call> She nods. "Hello."';
+ const ctx={liveExpand:stream.stripToolXmlBlocks,liveOpts:opts,liveDual:true,liveCharName:'Test',liveMessageId:'m',liveEpoch:1,pcmId:null,toastBackendError(){throw Error('unexpected provider error')}};
+ const text=project.call(ctx,raw,true);
+ const parts=stream.planLiveDualVoice(text,true,livePhrases);
+ for(let n=0;n<parts.length;n++)await synth.call(ctx,parts[n],n,1);
+ assert.deepEqual(requests.map(a=>[a[0],a[4].voice]),[['She nods.','amelia'],['Hello.','kitty']]);
+});

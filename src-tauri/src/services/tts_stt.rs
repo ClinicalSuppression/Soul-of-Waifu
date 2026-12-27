@@ -110,15 +110,30 @@ impl TtsSttService {
         }
         Some(format!("{}{}", Self::mixed_message_prefix(logical_id), generation.to_ascii_lowercase()))
     }
+    fn is_chunk_suffix(suffix: &str) -> bool {
+        suffix.strip_prefix("_s").is_some_and(|n|
+            (3..=4).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit()))
+    }
+    fn exact_or_chunk(stem: &str, base: &str) -> bool {
+        stem == base || stem.strip_prefix(base).is_some_and(Self::is_chunk_suffix)
+    }
+    fn is_mixed_cache_stem(stem: &str) -> bool {
+        let Some(rest)=stem.strip_prefix("sow_mix_v1_") else { return false; };
+        let Some((hash, generation_and_chunk))=rest.split_once('_') else { return false; };
+        if hash.len()!=32 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) { return false; }
+        let Some(generation)=generation_and_chunk.get(..10) else { return false; };
+        generation.bytes().all(|b| b.is_ascii_hexdigit()) &&
+            (generation_and_chunk.len()==10 || generation_and_chunk.get(10..).is_some_and(Self::is_chunk_suffix))
+    }
     pub fn matches_message_audio_file(message_id: &str, filename: &str) -> bool {
         let Some(stem) = filename.strip_suffix(".wav") else { return false; };
         if let Some(generation) = Self::mixed_storage_stem(message_id) {
-            return stem == generation || stem.strip_prefix(&generation).is_some_and(|suffix| suffix.starts_with("_s"));
+            return Self::exact_or_chunk(stem,&generation);
         }
-        // Retain existing single-voice filename deletion, plus all generations
-        // of this exact logical message, including imported long IDs.
-        stem.starts_with(&Self::sanitize_message_id(message_id)) ||
-            stem.starts_with(&Self::mixed_message_prefix(message_id))
+        if Self::is_mixed_cache_stem(stem) {
+            return stem.starts_with(&Self::mixed_message_prefix(message_id));
+        }
+        Self::exact_or_chunk(stem,&Self::sanitize_message_id(message_id))
     }
     fn sanitize_message_id(mid: &str) -> String {
         if let Some(stem) = Self::mixed_storage_stem(mid) {
@@ -139,6 +154,9 @@ impl TtsSttService {
         let cut = cut.trim_matches('_');
         if cut.is_empty() {
             "preview".to_string()
+        } else if Self::is_mixed_cache_stem(cut) {
+            // Imported ordinary logical IDs must not occupy the reserved mixed namespace.
+            format!("legacy_{cut}")
         } else {
             cut.to_string()
         }
@@ -185,6 +203,14 @@ mod mixed_storage_tests {
         assert!(!TtsSttService::matches_message_audio_file(&generation,&second_file));
         assert!(!TtsSttService::matches_message_audio_file(&generation,&other_file));
         assert!(TtsSttService::matches_message_audio_file("msg-123","msg-123_s001.wav"));
+        assert!(!TtsSttService::matches_message_audio_file("sow",&first_file));
+        assert!(!TtsSttService::matches_message_audio_file(&first,&first_file));
+        assert!(!TtsSttService::matches_message_audio_file("sow_mix",&second_file));
+        assert!(!TtsSttService::matches_message_audio_file("msg-1","msg-10.wav"));
+        assert!(TtsSttService::matches_message_audio_file("msg-1","msg-1.wav"));
+        assert!(TtsSttService::matches_message_audio_file("msg-1","msg-1_s001.wav"));
+        assert!(!TtsSttService::matches_message_audio_file("msg-1","msg-1_something.wav"));
+
 
     }
 }
