@@ -630,25 +630,34 @@ pub fn tts_delete_character_audio(character_name: String) -> Result<(), String> 
     std::fs::remove_dir_all(&dir).map_err(|e| format!("TTS_CACHE_DELETE: {}", e))
 }
 #[tauri::command]
-pub fn tts_delete_message_audio(character_name: String, message_id: String, generation: Option<String>) -> Result<(), String> {
+pub fn tts_delete_message_audio(character_name: String, message_id: String, generation: Option<String>, chat_id: Option<String>) -> Result<(), String> {
     let base = TtsSttService::resolve_generation_audio_path(&character_name, &message_id, generation.as_deref())?;
-    // Apply the same namespace matcher to both merged recordings and chunks.
-    if let Some(parent) = base.parent() {
-        if let Ok(entries) = std::fs::read_dir(parent) {
-            for entry in entries.flatten() {
-                let name = entry.file_name();
-                let name = name.to_string_lossy();
-                let matches = match generation.as_deref() {
-                    Some(token) => TtsSttService::matches_generation_audio_file(&message_id, token, &name),
-                    None => TtsSttService::matches_message_audio_file(&message_id, &name),
-                };
-                if matches {
-                    let _ = std::fs::remove_file(entry.path());
+    let cleanup = |allow_mixed: bool, protected: &std::collections::HashSet<String>| -> Result<(), String> {
+        if protected.iter().any(|key| TtsSttService::is_short_audio_cache_key(key)) { return Ok(()); }
+        if let Some(parent) = base.parent() {
+            if let Ok(entries) = std::fs::read_dir(parent) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    let name = name.to_string_lossy();
+                    let matches = match generation.as_deref() {
+                        Some(token) => TtsSttService::matches_generation_audio_file(&message_id, token, &name),
+                        None if allow_mixed => TtsSttService::matches_message_audio_file(&message_id, &name),
+                        None => TtsSttService::matches_legacy_message_audio_file(&message_id, &name),
+                    };
+                    if matches && !TtsSttService::audio_cache_key(&name).is_some_and(|key| protected.contains(&key)) {
+                        let _ = std::fs::remove_file(entry.path());
+                    }
                 }
             }
         }
+        Ok(())
+    };
+    if generation.is_some() { cleanup(true, &std::collections::HashSet::new()) }
+    else {
+        crate::services::storage::StorageService::with_message_audio_cleanup(
+            &character_name, &message_id, chat_id.as_deref(), cleanup,
+        )
     }
-    Ok(())
 }
 #[tauri::command]
 pub fn tts_replay_message(

@@ -137,12 +137,35 @@ impl TtsSttService {
         generation.bytes().all(|b| b.is_ascii_hexdigit()) &&
             (generation_and_chunk.len()==10 || generation_and_chunk.get(10..).is_some_and(Self::is_chunk_suffix))
     }
+    // Cache filenames are ASCII. Compare basenames conservatively rather than
+    // resolving imported paths (which may point outside this data root or use
+    // different slash/case/prefix conventions). A false match retains a cache
+    // file; it never deletes an unrelated reference.
+    pub fn audio_cache_key(path: &str) -> Option<String> {
+        if path.starts_with("data:") || path.starts_with("blob:") { return None; }
+        let leaf = path.rsplit(['/', '\\']).next()?;
+        let leaf = leaf.split('?').next()?;
+        let leaf = if leaf.as_bytes().get(1) == Some(&b':') && leaf.as_bytes()[0].is_ascii_alphabetic() { &leaf[2..] } else { leaf };
+        let key = leaf.split(':').next()?.trim_end_matches([' ', '.']).to_ascii_lowercase();
+        key.ends_with(".wav").then_some(key)
+    }
+    pub fn is_short_audio_cache_key(key: &str) -> bool {
+        // On Windows a DOS 8.3 alias can have a different basename. Refuse
+        // broad deletion when its long filename cannot be proven without
+        // resolving an imported path from outside the cache.
+        cfg!(windows) && key.strip_suffix(".wav").and_then(|stem| stem.rsplit_once('~'))
+            .is_some_and(|(_, suffix)| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
+    }
     pub fn matches_message_audio_file(message_id: &str, filename: &str) -> bool {
         let Some(stem) = filename.strip_suffix(".wav") else { return false; };
         if Self::is_mixed_cache_stem(stem) {
             return stem.starts_with(&Self::mixed_message_prefix(message_id));
         }
         Self::exact_or_chunk(stem,&Self::sanitize_message_id(message_id))
+    }
+    pub fn matches_legacy_message_audio_file(message_id: &str, filename: &str) -> bool {
+        let Some(stem) = filename.strip_suffix(".wav") else { return false; };
+        !Self::is_mixed_cache_stem(stem) && Self::exact_or_chunk(stem, &Self::sanitize_message_id(message_id))
     }
     fn sanitize_message_id(mid: &str) -> String {
         let mapped: String = mid
@@ -183,6 +206,17 @@ impl TtsSttService {
 #[cfg(test)]
 mod mixed_storage_tests {
     use super::TtsSttService;
+    #[test]
+    fn audio_reference_keys_preserve_windows_and_relative_path_spellings() {
+        for path in [r"C:\cache\RECORD.WAV", "C:/cache/Record.wav", r"\\?\C:\cache\record.wav", r"app\data\record.wav", "../record.wav", "C:record.wav", "record.wav. ", "record.wav:stream"] {
+            assert_eq!(TtsSttService::audio_cache_key(path).as_deref(), Some("record.wav"), "{path}");
+        }
+        assert_ne!(TtsSttService::audio_cache_key("other.wav"),TtsSttService::audio_cache_key("record.wav"));
+        assert_eq!(TtsSttService::audio_cache_key("data:audio/wav;base64,abc"),None);
+        assert_eq!(TtsSttService::audio_cache_key("blob:record.wav"),None);
+        assert_eq!(TtsSttService::is_short_audio_cache_key("record~1.wav"),cfg!(windows));
+        assert!(!TtsSttService::is_short_audio_cache_key("record~abc.wav"));
+    }
     #[test]
     fn imported_logical_id_cannot_alias_another_mixed_generation() {
         let imported = "sow-mix-v1-0123456789:actual-message";

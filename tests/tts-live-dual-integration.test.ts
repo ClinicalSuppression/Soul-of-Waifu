@@ -898,3 +898,31 @@ test('malformed bracket pre-scan and stripping remain bounded with repeated unma
  assert.equal(after[1].name,'web_search');
  assert.equal(after[1].args.query,'preserve " literal { and }');
 });
+
+test('persistent message invalidation supplies the origin chat explicitly, not a generation token',async()=>{
+ const calls:any[]=[];
+ const invalidate=method<Function>('  async invalidateMessageAudio(','  async stop(',{ttsDeleteMessageAudio:async(...args:any[])=>{calls.push(args)}});
+ await invalidate.call({},'Test','same','origin');
+ assert.deepEqual(calls,[['Test','same',undefined,'origin']]);
+ const chat=fs.readFileSync(new URL('../src/lib/stores/chat.svelte.ts',import.meta.url),'utf8');
+ assert.equal((chat.match(/invalidateMessageAudio\(this\.activeCharacter\.name, msgId, this\.activeChatId\)/g)||[]).length,3,'edit, regenerate and cycle must identify the origin chat');
+});
+
+test('actual chat imports retain audio paths independently of logical message IDs',async()=>{
+ const chat=fs.readFileSync(new URL('../src/lib/stores/chat.svelte.ts',import.meta.url),'utf8');
+ const a=chat.indexOf('  async importChatSession('),b=chat.indexOf('  async renameChatSession(',a);
+ const js=ts.transpileModule(chat.slice(a,b).trim().replace(/^async /,'async function '),{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.None}}).outputText;
+ const recording='C:/Synthetic/Audio/sow_mix_v1_example.wav';
+ const shard={character_name:'Synthetic fixture',current_chat:'origin',chats:{origin:{chat_content:{original:{message_id:'original',tts_audio:[recording]}}}}};
+ const saves:any[]=[];
+ const bindings={charactersStore:{activeShard:shard,saveActiveShard:async()=>{saves.push(structuredClone(shard))}},migrateVariablesState:()=>({state:{}}),seedVariablesState:()=>({})};
+ const run=new Function(...Object.keys(bindings),js+'\nreturn importChatSession')(...Object.values(bindings));
+ const ctx={abortActiveTurn(){},openCharacterChat:async()=>{}};
+ const importedFlat={message_id:'different-flat',tts_audio:[recording]};
+ const importedNested={message_id:'different-nested',extra:{tts_audio:[recording]}};
+ const flatId=await run.call(ctx,{chat_name:'flat',chat_content:{'different-flat':importedFlat}});
+ const nestedId=await run.call(ctx,{chat_name:'nested',messages:[importedNested]});
+ assert.deepEqual(saves[0].chats[flatId].chat_content['different-flat'],importedFlat);
+ assert.deepEqual(saves[1].chats[nestedId].chat_content['different-nested'],importedNested);
+ assert.equal(saves[1].chats.origin.chat_content.original.tts_audio[0],recording);
+});

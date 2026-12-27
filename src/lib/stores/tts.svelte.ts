@@ -1190,9 +1190,9 @@ class TtsStore {
     this.stopAudio();
   }
 
-  async invalidateMessageAudio(characterName: string, messageId: string): Promise<void> {
+  async invalidateMessageAudio(characterName: string, messageId: string, chatId: string): Promise<void> {
     try {
-      await ttsDeleteMessageAudio(characterName, messageId);
+      await ttsDeleteMessageAudio(characterName, messageId, undefined, chatId);
     } catch {}
   }
 

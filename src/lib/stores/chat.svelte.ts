@@ -4078,7 +4078,7 @@ class ChatStore {
     }
     msg.tts_audio = [];
     if (this.activeCharacter?.name) {
-      void ttsStore.invalidateMessageAudio(this.activeCharacter.name, msgId);
+      void ttsStore.invalidateMessageAudio(this.activeCharacter.name, msgId, this.activeChatId);
     }
 
     if (await charactersStore.switchVariantInActiveShard(msgId, dirNum) !== null) {
@@ -4204,7 +4204,7 @@ class ChatStore {
     const stashedEmotion = msg.emotion;
     msg.tts_audio = [];
     if (this.activeCharacter?.name) {
-      void ttsStore.invalidateMessageAudio(this.activeCharacter.name, msgId);
+      void ttsStore.invalidateMessageAudio(this.activeCharacter.name, msgId, this.activeChatId);
     }
     msg.text = '';
     msg.thought = '';
@@ -4441,7 +4441,7 @@ class ChatStore {
     msg.text = trimmed;
     msg.tts_audio = [];
     if (this.activeCharacter?.name) {
-      void ttsStore.invalidateMessageAudio(this.activeCharacter.name, msgId);
+      void ttsStore.invalidateMessageAudio(this.activeCharacter.name, msgId, this.activeChatId);
     }
     if (msg.variants && msg.currentVariantIndex !== undefined && msg.variants[msg.currentVariantIndex] !== undefined) {
       const v = msg.variants[msg.currentVariantIndex];

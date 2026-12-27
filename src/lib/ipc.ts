@@ -830,9 +830,9 @@ export async function ttsDeleteCharacterAudio(characterName: string): Promise<vo
   await invoke('tts_delete_character_audio', { characterName });
 }
 
-export async function ttsDeleteMessageAudio(characterName: string, messageId: string, generation?: string): Promise<void> {
+export async function ttsDeleteMessageAudio(characterName: string, messageId: string, generation?: string, chatId?: string): Promise<void> {
   if (!isTauri()) return;
-  await invoke('tts_delete_message_audio', { characterName, messageId, generation });
+  await invoke('tts_delete_message_audio', { characterName, messageId, generation, chatId });
 }
 
 export async function ttsListRvcModels(): Promise<any[]> {
