@@ -74,3 +74,14 @@ test('muting a turn before first audio settles only that owned speaking turn',()
  run.call(ctx);assert.equal(done,1);
  const processing={...ctx,isSpeakerMuted:false,state:'PROCESSING',callTtsMessageId:'own'};run.call(processing);assert.equal(done,1);
 });
+
+test('a call muted during generation settles when the same turn completes without live audio',async()=>{
+ const a=calling.indexOf('  private async finishCallLiveTts('),b=calling.indexOf('  private speakCurrentResponse(',a);
+ assert.ok(a>=0&&b>a);
+ const finish=compile<Function>(calling.slice(a,b).replace('private async finishCallLiveTts','async function finishCallLiveTts'),{ttsStore:{finishLiveStream:async()=>{throw new Error('cancelled stream should not finish')}}},'finishCallLiveTts');
+ let settled=0;
+ const ctx={callLiveTtsActive:false,callTtsMessageId:null,turnEpoch:1,callIsStopped:false,isSpeakerMuted:true,state:'SPEAKING',onTtsPlaybackFinished(){settled++;this.state='LISTENING'}};
+ assert.equal(await finish.call(ctx,true),true);
+ assert.equal(settled,1);assert.equal(ctx.state,'LISTENING');
+ assert.equal(await finish.call(ctx,false),false);
+});

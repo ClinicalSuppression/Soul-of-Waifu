@@ -21,6 +21,7 @@ test('live store accepts opt-in dual voice, retaining the existing queue',()=>{
  const ctx={cancelLiveStream(){},stopAudio(){},speakEpoch:0,liveEpoch:0,streamedMessageIds:new Set()};
  assert.equal(begin.call(ctx,'Test','m1',opts,(s:string)=>s),true);
  assert.equal((ctx as any).liveDual,true);
+ assert.match((ctx as any).liveStorageId,/^sow-mix-v1-[0-9a-f]{10}:m1$/);
 });
 test('live queue flushes only ready role-specific segments without waiting for final',()=>{
  const flush=method<Function>('  private flushLivePending(','  private enqueueLiveSegment(',{...stream,livePhrases,TTS_STREAM_MAX_CHUNKS:150});
@@ -103,12 +104,13 @@ test('new tool round resets comparison only for its owner; total and queue stay 
  round.call(ctx,'owned'); assert.equal(ctx.liveRaw,''); assert.equal(ctx.liveDualSource,''); assert.equal(ctx.liveDualEmitted.length,0); assert.equal(ctx.liveDualTotal,1); assert.deepEqual(ctx.liveSynthQueue,queue);
 });
 test('halted finalizer cannot concatenate, persist, or suggest full replay',async()=>{
- const fn=method<Function>('  async finishLiveStream(','  cancelLiveStream(',{ttsConcatChunks:async()=>{throw new Error('must not concatenate')},ttsDeleteMessageAudio:async()=>{},invoke:async()=>{},appLogger:{info(){},warn(){}}});
  let combined=0;
+ const fn=method<Function>('  async finishLiveStream(','  cancelLiveStream(',{ttsConcatChunks:async()=>{combined++;return{success:true,audio_path:'must-not-exist.wav'}},ttsDeleteMessageAudio:async()=>{},invoke:async()=>{},appLogger:{info(){},warn(){}}});
  const ctx={liveMessageId:'m',liveStorageId:'m_mix_123',liveEpoch:3,liveCharName:'Test',liveDual:true,liveDualHalted:'revision',livePlayDone:0,liveSynthDone:1,pcmId:'',liveChunkIndex:1,streamedMessageIds:new Set(['m']),flushLivePending(){},checkSettled(){(this as any).settleLive()},audio:null,speakingMessageId:'m'};
  const result=await fn.call(ctx,{expectedId:'m'});
  assert.deepEqual(result,{status:'halted',audioPath:null,played:false});
  assert.equal(ctx.liveMessageId,null);
+ assert.equal(combined,0);
 });
 test('delayed PCM setup is canceled if mixed stream halts before session admission',async()=>{
  let complete!:()=>void; const pending=new Promise<void>(r=>{complete=r}); const events:any[]=[];
@@ -118,11 +120,13 @@ test('delayed PCM setup is canceled if mixed stream halts before session admissi
  assert.equal(ctx.pcmId,'');assert.equal(events.at(-1)[0],'voice_control');assert.equal(events.at(-1)[1].action,'cancel');
 });
 test('halted mixed chat retains turn marker so later autospeak does not replay',async()=>{
- const fn=method<Function>('  async finishLiveStream(','  cancelLiveStream(',{ttsConcatChunks:async()=>{throw new Error('must not concatenate')},ttsDeleteMessageAudio:async()=>{},invoke:async()=>{},appLogger:{info(){},warn(){}}});
+ let combined=0;
+ const fn=method<Function>('  async finishLiveStream(','  cancelLiveStream(',{ttsConcatChunks:async()=>{combined++;return{success:true,audio_path:'must-not-exist.wav'}},ttsDeleteMessageAudio:async()=>{},invoke:async()=>{},appLogger:{info(){},warn(){}}});
  const ctx={liveMessageId:'m',liveStorageId:'m_mix_123',liveEpoch:3,liveCharName:'Test',liveDual:true,liveDualHalted:'revision',livePlayDone:0,liveSynthDone:1,pcmId:'',liveChunkIndex:1,streamedMessageIds:new Set(['m']),flushLivePending(){},checkSettled(){(this as any).settleLive()},audio:null,speakingMessageId:'m'};
  const result=await fn.call(ctx,{expectedId:'m'});
  assert.equal(result.status,'halted');
  assert.ok(ctx.streamedMessageIds.has('m'));
+ assert.equal(combined,0);
 });
 test('in-flight synthesis cannot enter playback after a revision halt or send stale queue entries',async()=>{
  let done!:(p:string)=>void;
@@ -137,8 +141,11 @@ test('in-flight synthesis cannot enter playback after a revision halt or send st
 });
 test('mixed visibility filter runs before unsafe expansion and after expanded text',()=>{
  const func=method<Function>('  private projectMixedLive(','  beginLiveRound(',{...stream});
- const ctx={liveExpand(x:string){assert.doesNotMatch(x,/SECRET_BEFORE/);return x+' [TOOL: lookup {"value":"SECRET_AFTER"'}};
+ let expandedInput:string|undefined;
+ const ctx={liveExpand(x:string){expandedInput=x;return x+' [TOOL: lookup {"value":"SECRET_AFTER"'}};
  const value=func.call(ctx,'Open. [TOOL: lookup {"value":"SECRET_BEFORE"',false);
+ assert.equal(typeof expandedInput,'string');
+ assert.doesNotMatch(expandedInput!,/SECRET_BEFORE/);
  assert.doesNotMatch(value,/SECRET_/);
 });
 test('late synthesis writes are reaped using the cancelled generation prefix only',async()=>{
@@ -151,4 +158,29 @@ test('late synthesis writes are reaped using the cancelled generation prefix onl
  done('old.wav');await run;
  assert.deepEqual(cleaned,[['Test','m_mix_old']]);
  assert.equal(ctx.liveSynthBusy,true);
+});
+
+test('cancelled single voice backend failure cannot start stale browser fallback',async()=>{
+ let reject!:(x:unknown)=>void;const pending=new Promise((_r,j)=>{reject=j});let browser=0;
+ const speak=method<Function>('  async speakMessage(','  async replayMessage(',{
+  ...dual,...stream,filterVoicingText:(s:string)=>s,prepareBoundedVoiceText:(s:string)=>({text:s,truncated:false}),splitTtsChunks:()=>[],clampVolume:()=>100,
+  isTauri:()=>true,ttsSpeak:()=>pending,appLogger:{info(){}},console:{warn(){}}
+ });
+ const ctx={speakEpoch:0,browserEpoch:0,cancelLiveStream(){},cacheText(){},stopAudio(){},synthesizingMessageId:null,toastBackendError(){},speakBrowser(){browser++;return true}};
+ const run=speak.call(ctx,'Test','old','Hello.',{speak:{engine:'Edge-TTS',voice:'voice',extra:{}}});
+ ctx.speakEpoch++;ctx.synthesizingMessageId='replacement';reject(new Error('failure'));
+ assert.equal(await run,null);assert.equal(browser,0);assert.equal(ctx.synthesizingMessageId,'replacement');
+});
+test('an empty second tool round never re-emits the first round speech',async()=>{
+ const chat=fs.readFileSync(new URL('../src/lib/api/chat-client.ts',import.meta.url),'utf8');
+ const a=chat.indexOf('export async function runToolLoop('),b=chat.indexOf('function toolNeedsApproval(',a);
+ assert.ok(a>=0&&b>a);
+ const js=ts.transpileModule(chat.slice(a,b).replace('export async function','async function'),{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.None}}).outputText;
+ let round=0;const said:string[]=[];
+ const deps={resolveActiveProvider:()=>({kind:'openai',method:'Local LLM',headers:{},model:'mock'}),safeEnabledToolIds:()=>['check'],MAX_TOOL_LOOP_ITERATIONS:2,hasImagePart:()=>false,estimatePromptTokens:()=>1,clampGenerationTokens:()=>100,toOpenAIFunctionsWithExternal:()=>[],requestSampling:(x:unknown)=>x,
+ fetchOpenAiSse:async(_e:unknown,_h:unknown,_p:unknown,cb:any)=>{round++;if(round===1){cb.onText('Checking.','Checking.');return{text:'Checking.',toolCalls:[{id:'c',name:'check',args:{},args_json:'{}'}]}}return{text:'',toolCalls:[]}},
+ isToolAdvertised:()=>true,toolNeedsApproval:()=>false,imageResultDataUrl:()=>null,toolResultText:()=> 'done',looksLikeContextOverflow:()=>false};
+ const run=new Function(...Object.keys(deps),js+'\nreturn runToolLoop')(...Object.values(deps));
+ const result=await run([],{}, {onText:(_d:string,f:string)=>said.push(f)},{enabledTools:['check'],maxIterations:2,execute:async()=>({ok:true})});
+ assert.equal(round,2);assert.equal(said.filter(x=>x==='Checking.').length,1);assert.notEqual(result.text,'Checking.');
 });

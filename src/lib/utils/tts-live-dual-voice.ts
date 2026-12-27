@@ -117,6 +117,20 @@ function balancedClose(text:string, start:number, open:string, close:string, jso
   return -1;
 }
 
+const SPECIAL_OPENERS=['[think]','|begin_of_thought|','<|start_thinking|>','<|think|>','<|thinking|>','<|thought|>','<|reasoning|>','<|channel|>analysis','<|channel|>thought'];
+// Examine only a viable opener prefix. Stop on the first mismatch instead of
+// lowercasing every remaining suffix in delimiter-heavy cumulative responses.
+function partialSpecialOpener(text:string,start:number):boolean {
+  let prefix='';
+  for(let i=start;i<text.length;i++){
+    const c=text[i];
+    if(/\s/u.test(c))continue;
+    prefix+=c.toLowerCase();
+    if(!SPECIAL_OPENERS.some(mark=>mark.startsWith(prefix)))return false;
+  }
+  return true;
+}
+
 /** Stable, fail-closed visible-text projection for mixed speech. Never emit
  * a potential hidden opener or unresolved link before its meaning is known.
  * At EOF unclosed hidden content is discarded, not spoken. */
@@ -142,8 +156,7 @@ export function sanitizeMixedSpeech(text:string, final:boolean, depth=0):string 
         out+=' ';i=close.lastIndex;specialHandled=true;break;
       }
       if(specialHandled)continue;
-      const partial=text.slice(i).toLowerCase().replace(/\s+/g,'');
-      if(!final && ['[think]','|begin_of_thought|','<|start_thinking|>','<|think|>','<|thinking|>','<|thought|>','<|reasoning|>','<|channel|>analysis','<|channel|>thought'].some(mark=>mark.startsWith(partial)))break;
+      if(!final && partialSpecialOpener(text,i))break;
     }
     if(text[i]==='`'){
       const rest=text.slice(i);

@@ -95,7 +95,35 @@ impl TtsSttService {
         let safe_mid = Self::sanitize_message_id(message_id);
         Self::resolve_character_audio_dir(char_name).join(format!("{}.wav", safe_mid))
     }
+    // The frontend sends the full logical ID and an opaque generation token.
+    // Hashing the logical ID here keeps names bounded without losing the
+    // association needed by edits or allowing stale cleanup to remove siblings.
+    fn mixed_message_prefix(logical_id: &str) -> String {
+        use sha2::{Digest, Sha256};
+        let hash = format!("{:x}", Sha256::digest(logical_id.as_bytes()));
+        format!("sow_mix_v1_{}_", &hash[..32])
+    }
+    fn mixed_storage_stem(storage_id: &str) -> Option<String> {
+        let (generation, logical_id) = storage_id.strip_prefix("sow-mix-v1-")?.split_once(':')?;
+        if generation.len() != 10 || !generation.bytes().all(|b| b.is_ascii_hexdigit()) || logical_id.is_empty() {
+            return None;
+        }
+        Some(format!("{}{}", Self::mixed_message_prefix(logical_id), generation.to_ascii_lowercase()))
+    }
+    pub fn matches_message_audio_file(message_id: &str, filename: &str) -> bool {
+        let Some(stem) = filename.strip_suffix(".wav") else { return false; };
+        if let Some(generation) = Self::mixed_storage_stem(message_id) {
+            return stem == generation || stem.strip_prefix(&generation).is_some_and(|suffix| suffix.starts_with("_s"));
+        }
+        // Retain existing single-voice filename deletion, plus all generations
+        // of this exact logical message, including imported long IDs.
+        stem.starts_with(&Self::sanitize_message_id(message_id)) ||
+            stem.starts_with(&Self::mixed_message_prefix(message_id))
+    }
     fn sanitize_message_id(mid: &str) -> String {
+        if let Some(stem) = Self::mixed_storage_stem(mid) {
+            return stem;
+        }
         let mapped: String = mid
             .chars()
             .map(|c| {
@@ -125,5 +153,38 @@ impl TtsSttService {
              character '{char_name}'. Use commands::tts_stt::tts_speak, which runs the real \
              engine and returns a written .wav path."
         ))
+    }
+}
+
+#[cfg(test)]
+mod mixed_storage_tests {
+    use super::TtsSttService;
+    #[test]
+    fn long_mixed_ids_preserve_logical_identity_and_isolate_generations() {
+        let a=format!("{}A", "x".repeat(80));
+        let b=format!("{}B", "x".repeat(80));
+        let first=TtsSttService::sanitize_message_id(&format!("sow-mix-v1-0123456789:{a}"));
+        let second=TtsSttService::sanitize_message_id(&format!("sow-mix-v1-9876543210:{a}"));
+        let other=TtsSttService::sanitize_message_id(&format!("sow-mix-v1-0123456789:{b}"));
+        assert!(first.starts_with("sow_mix_v1_"));
+        assert_eq!(first.len(),54);
+        assert_ne!(first,second);
+        assert_ne!(first,other);
+        assert_eq!(&first[..43], &second[..43]);
+        assert_ne!(&first[..43], &other[..43]);
+        let first_file=format!("{first}.wav");
+        let first_chunk=format!("{first}_s001.wav");
+        let other_file=format!("{other}.wav");
+        let second_file=format!("{second}.wav");
+        assert!(TtsSttService::matches_message_audio_file(&a,&first_file));
+        assert!(TtsSttService::matches_message_audio_file(&a,&second_file));
+        assert!(!TtsSttService::matches_message_audio_file(&a,&other_file));
+        let generation=format!("sow-mix-v1-0123456789:{a}");
+        assert!(TtsSttService::matches_message_audio_file(&generation,&first_file));
+        assert!(TtsSttService::matches_message_audio_file(&generation,&first_chunk));
+        assert!(!TtsSttService::matches_message_audio_file(&generation,&second_file));
+        assert!(!TtsSttService::matches_message_audio_file(&generation,&other_file));
+        assert!(TtsSttService::matches_message_audio_file("msg-123","msg-123_s001.wav"));
+
     }
 }

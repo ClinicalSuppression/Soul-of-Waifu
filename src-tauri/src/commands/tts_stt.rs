@@ -633,16 +633,12 @@ pub fn tts_delete_message_audio(character_name: String, message_id: String) -> R
     if base.is_file() {
         let _ = std::fs::remove_file(&base);
     }
-    let stem = base
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("preview");
     if let Some(parent) = base.parent() {
         if let Ok(entries) = std::fs::read_dir(parent) {
             for entry in entries.flatten() {
                 let name = entry.file_name();
                 let name = name.to_string_lossy();
-                if name.starts_with(stem) && name.ends_with(".wav") {
+                if TtsSttService::matches_message_audio_file(&message_id, &name) {
                     let _ = std::fs::remove_file(entry.path());
                 }
             }

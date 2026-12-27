@@ -1904,6 +1904,7 @@ export async function runToolLoop(
     if (signal?.aborted) throw new Error('ABORTED');
     iterations = iter;
     roundEmitted = false;
+    roundText = '';
     if(iter>1) onEvent?.onRoundStart?.();
 
     const roundCb: StreamCallbacks = {

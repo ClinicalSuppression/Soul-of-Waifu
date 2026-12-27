@@ -45,3 +45,12 @@ test('alternate reasoning marker families stay hidden at every streamed prefix',
    assert.equal(sanitizeMixedSpeech(raw,true).replace(/\s+/g,' ').trim(),'Open. After.');
  }
 });
+
+test('special opener detection does not normalize a whole suffix at each delimiter',()=>{
+ const raw='[x] <x> |x '.repeat(1600);
+ let scanned=0;
+ const lower=String.prototype.toLowerCase;
+ String.prototype.toLowerCase=function(){scanned+=String(this).length;return lower.call(this)};
+ try{assert.equal(sanitizeMixedSpeech(raw,false),raw);assert.equal(sanitizeMixedSpeech(raw,true),raw)}finally{String.prototype.toLowerCase=lower}
+ assert.ok(scanned<raw.length*20,'normalized '+scanned+' characters for '+raw.length+' input');
+});

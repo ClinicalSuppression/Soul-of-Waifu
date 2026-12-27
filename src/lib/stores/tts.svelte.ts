@@ -768,7 +768,7 @@ class TtsStore {
         console.warn('[TtsStore] backend synthesis error:', err);
         if (myEpoch === this.speakEpoch) this.toastBackendError(failMsg);
       }
-      if (dual && myEpoch !== this.speakEpoch) return null;
+      if (myEpoch !== this.speakEpoch) return null;
       this.synthesizingMessageId = null;
       if (!permitsBrowserFallback(engine, requestExtra, dual)) return null;
       return this.speakBrowser(messageId, filtered, opts) ? `spoken:${Date.now()}` : null;
@@ -814,7 +814,7 @@ class TtsStore {
     this.liveMessageId = messageId;
     this.liveClosed = false;
     this.liveDual = dual;
-    this.liveStorageId = dual ? messageId.slice(0,48)+'_mix_'+crypto.randomUUID().replace(/-/g,'').slice(0,10) : messageId;
+    this.liveStorageId = dual ? 'sow-mix-v1-'+crypto.randomUUID().replace(/-/g,'').slice(0,10)+':'+messageId : messageId;
     this.liveDualTotal = 0;
     this.liveDualSource = '';
     this.liveDualEmitted = [];

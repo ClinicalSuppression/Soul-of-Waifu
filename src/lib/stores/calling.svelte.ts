@@ -1783,7 +1783,12 @@ export class CallingStore {
   }
 
   private async finishCallLiveTts(started:boolean): Promise<boolean> {
-    if (!this.callLiveTtsActive) return started;
+    if (!this.callLiveTtsActive) {
+      // A live stream muted/cancelled during generation never reaches its
+      // finalizer. Settle the completed turn without replaying the spoken prefix.
+      if (started) this.onTtsPlaybackFinished();
+      return started;
+    }
     this.callLiveTtsActive = false;
     const id=this.callTtsMessageId;
     const turn=this.turnEpoch;
