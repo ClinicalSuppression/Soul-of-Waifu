@@ -33,16 +33,23 @@ export function planLiveDualVoice(raw: string, final: boolean, phrases: typeof l
     const c=chars[i], prev=chars[i-1], next=chars[i+1];
     const wasEscaped=escaped;
     escaped=c==='\\' ? !escaped : false;
-    if (c==='*' && !wasEscaped) {
+    if (c==='*') {
+      if(wasEscaped) { if(span.endsWith('\\')) span=span.slice(0,-1); lineStart=false; continue; }
       // A paired, single-asterisk action at start of line is the sole
       // recovery cue. Bold emphasis and inline stars do not reset a quote.
       if (quote && lineStart && prev!=='*' && next!=='*') {
-        let a=i+1;
-        while(a<chars.length && a-i<=MAX_ACTION_LOOKAHEAD && chars[a]!=='\n' && chars[a]!=='*') a++;
-        const paired=chars[a]==='*' && chars[a+1]!=='*' && a>i+1;
-        if (paired && (final || a+1<chars.length)) { emit(true); quote=''; }
-        else if (!final && a===chars.length && a-i<=MAX_ACTION_LOOKAHEAD) { emit(true); break; }
-        else if (!final && paired && a===chars.length-1) { emit(true); break; }
+        let a=i+1, odd=false;
+        for(;a<chars.length && a-i<=MAX_ACTION_LOOKAHEAD && chars[a]!=='\n';a++){
+          if(chars[a]==='*' && !odd) break;
+          odd=chars[a]==='\\' ? !odd : false;
+        }
+        const paired=chars[a]==='*' && !odd && chars[a+1]!=='*' && a>i+1;
+        let after=a+1;
+        if(paired) while(after<chars.length && /[ \t\r]/u.test(chars[after])) after++;
+        if (paired && (chars[after]==='\n' || (final && after>=chars.length) ||
+          (after>a+1 && after+1<chars.length && !!closing[chars[after]] && word(chars[after+1])))) { emit(true); quote=''; }
+        else if (!final && ((a===chars.length && a-i<=MAX_ACTION_LOOKAHEAD) ||
+          (paired && (after>=chars.length || (after===chars.length-1 && !!closing[chars[after]])) && after-i<=MAX_ACTION_LOOKAHEAD))) { emit(true); break; }
       }
       // Asterisk formatting is never forwarded to TTS.
       lineStart=false;
@@ -90,4 +97,113 @@ export function routeLiveVoice(dialogue: string, extra:Record<string,unknown>, r
 export function dualVoiceFormattingBlocks(config: {current_text_to_speech?:unknown;custom_dual_voice_enabled?:unknown}, mode: string): string[] {
   if (config.current_text_to_speech !== 'Custom' || config.custom_dual_voice_enabled !== true || mode !== 'Voice Everything') return [];
   return ['For speech playback, close every dialogue quotation. Keep descriptions outside quotations; if marking actions, put each complete *action* on its own line. Do not use decorative asterisks around dialogue.'];
+}
+const HIDDEN_TAGS = new Set(['think','thinking','reasoning','analysis','scratchpad','scratch_pad','scratch-pad','thought','thoughts','reason','reflect','reflection','monologue','inner_monologue','inner-monologue','chain_of_thought','chain-of-thought','cot','longcat_think','state_update','update_state','state-update','update-state','tool_call','function_call','tool_result','scenario_proposal']);
+const tagFamily=(tag:string)=>['state_update','update_state','state-update','update-state'].includes(tag)?'state_update':tag;
+
+/** Find a balanced bracket/parenthesis boundary with escapes; JSON tool
+ * arguments use double-quoted strings, while Markdown labels do not. */
+function balancedClose(text:string, start:number, open:string, close:string, json=false):number {
+  let depth=0, quoted=false, escaped=false;
+  for(let i=start;i<text.length;i++){
+    const c=text[i];
+    if(escaped){escaped=false;continue;}
+    if(c==='\\'){escaped=true;continue;}
+    if(json && c==='"'){quoted=!quoted;continue;}
+    if(quoted) continue;
+    if(c===open) depth++;
+    if(c===close && --depth===0) return i;
+  }
+  return -1;
+}
+
+/** Stable, fail-closed visible-text projection for mixed speech. Never emit
+ * a potential hidden opener or unresolved link before its meaning is known.
+ * At EOF unclosed hidden content is discarded, not spoken. */
+export function sanitizeMixedSpeech(text:string, final:boolean, depth=0):string {
+  if(depth>8) return '';
+  let out='', i=0;
+  const special = [
+      [/^\[think\]/i,/\[\/think\]/ig],
+      [/^\|begin_of_thought\|/i,/\|end_of_thought\|/ig],
+      [/^<\|\s*start_thinking\s*\|>/i,/<\|\s*end_thinking\s*\|>/ig],
+      [/^<\|(?:think|thinking|thought|reasoning)\|>/i,/<\/\|(?:think|thinking|thought|reasoning)\|>/ig],
+      [/^<\|\s*channel\s*\|>\s*(?:analysis|thought)\b/i,/<\|(?:end|return|call)\|>|<\|\s*channel\s*\|>\s*final\b/ig],
+    ] as const;
+  while(i<text.length){
+    let specialHandled=false;
+    if ('[<|'.includes(text[i])) {
+      for(const [open,close] of special){
+        const matched=text.slice(i).match(open);
+        if(!matched)continue;
+        close.lastIndex=i+matched[0].length;
+        const ended=close.exec(text);
+        if(!ended)return out;
+        out+=' ';i=close.lastIndex;specialHandled=true;break;
+      }
+      if(specialHandled)continue;
+      const partial=text.slice(i).toLowerCase().replace(/\s+/g,'');
+      if(!final && ['[think]','|begin_of_thought|','<|start_thinking|>','<|think|>','<|thinking|>','<|thought|>','<|reasoning|>','<|channel|>analysis','<|channel|>thought'].some(mark=>mark.startsWith(partial)))break;
+    }
+    if(text[i]==='`'){
+      const rest=text.slice(i);
+      if(rest.startsWith('```')){
+        const close=text.indexOf('```',i+3);
+        if(close<0) break;
+        out+=' ';i=close+3;continue;
+      }
+      if(!final && /^\x60{1,2}$/.test(rest)) break;
+    }
+    if(text[i]==='<'){
+      const rest=text.slice(i);
+      const head=rest.match(/^<\s*(\/?)\s*([a-z_-]+)(?=[\s/>])/i);
+      const partial=rest.match(/^<\s*\/?\s*([a-z_-]*)$/i);
+      if(partial && [...HIDDEN_TAGS].some(t=>t.startsWith(partial[1].toLowerCase()))) break;
+      if(head && HIDDEN_TAGS.has(head[2].toLowerCase())){
+        const firstEnd=text.indexOf('>',i+head[0].length);
+        if(firstEnd<0) break;
+        if(head[1] || /\/\s*>$/.test(text.slice(i,firstEnd+1))){out+=' ';i=firstEnd+1;continue;}
+        const stack=[tagFamily(head[2].toLowerCase())];
+        const tags=/<\s*(\/?)\s*([a-z_-]+)(?=[\s/>])[^>]*>/gi;
+        tags.lastIndex=firstEnd+1;
+        let match:RegExpExecArray|null, end=-1;
+        while((match=tags.exec(text))){
+          const name=match[2].toLowerCase();
+          if(!HIDDEN_TAGS.has(name)) continue;
+          const family=tagFamily(name);
+          if(match[1]){
+            if(stack.at(-1)===family)stack.pop();
+            if(!stack.length){end=tags.lastIndex;break;}
+          } else if(!/\/\s*>$/.test(match[0])) stack.push(family);
+        }
+        if(end<0)break;
+        out+=' ';i=end;continue;
+      }
+    }
+    if(text[i]==='['){
+      const rest=text.slice(i);
+      const hidden=/^\[\s*(?:tool|thinking)\s*:/i.test(rest);
+      const possible=/^\[\s*(?:t|to|too|tool|th|thi|thin|think|thinki|thinkin|thinking)\s*$/i.test(rest);
+      if(possible)break;
+      const close=balancedClose(text,i,'[',']',hidden);
+      if(hidden){
+        if(close<0)break;
+        out+=' ';i=close+1;continue;
+      }
+      if(close<0){
+        if(final)out+='['+sanitizeMixedSpeech(text.slice(i+1),true,depth+1);
+        break;
+      }
+      if(close+1===text.length && !final) break;
+      const label=sanitizeMixedSpeech(text.slice(i+1,close),true,depth+1);
+      if(text[close+1]==='('){
+        const dest=balancedClose(text,close+1,'(',')');
+        if(dest<0){if(final)out+=label;break;}
+        out+=label;i=dest+1;continue;
+      }
+      out+='['+label+']';i=close+1;continue;
+    }
+    out+=text[i++];
+  }
+  return out;
 }

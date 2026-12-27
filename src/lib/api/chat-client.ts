@@ -100,6 +100,7 @@ export function resolveChatProvider(
 export interface StreamCallbacks {
   onUsage?: (usage: { output: number; speed: number; server: boolean }) => void;
   onText: (delta: string, full: string) => void;
+  onRoundStart?: () => void;
   onThought?: (delta: string, full: string) => void;
   signal?: AbortSignal;
   sessionId?: string;
@@ -1800,6 +1801,7 @@ export interface ToolExecutionRecord {
 }
 
 export interface ToolLoopEvents {
+  onRoundStart?: () => void;
   onText?: (delta: string, full: string) => void;
   onThought?: (delta: string, full: string) => void;
   onToolCall?: (call: { id: string; name: string; args: unknown }) => void;
@@ -1902,6 +1904,7 @@ export async function runToolLoop(
     if (signal?.aborted) throw new Error('ABORTED');
     iterations = iter;
     roundEmitted = false;
+    if(iter>1) onEvent?.onRoundStart?.();
 
     const roundCb: StreamCallbacks = {
       sessionId: onEvent?.sessionId,
@@ -2091,7 +2094,7 @@ export async function runToolLoop(
         ? `[Tool loop paused by the user after ${billedCalls} billed requests without a final answer. The last tool results are in context — summarise them honestly instead of guessing.]`
         : `[Tool loop stopped after ${maxIter} rounds without a final answer. The last tool results are in context — summarise them honestly instead of guessing.]`
       : '';
-    if (finalText) emitText?.(finalText, finalText);
+    if (finalText) { onEvent?.onRoundStart?.(); emitText?.(finalText, finalText); }
   }
 
   return {
@@ -2128,6 +2131,7 @@ export async function chatSendWithTools(
     snapshot,
     {
       onText: cb.onText,
+      onRoundStart: cb.onRoundStart,
       onThought: cb.onThought,
       signal: cb.signal,
       sessionId: cb.sessionId,

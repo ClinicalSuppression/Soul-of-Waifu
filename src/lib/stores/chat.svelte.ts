@@ -3010,6 +3010,7 @@ class ChatStore {
           {
             sessionId,
             signal: this.streamAbortController?.signal,
+            onRoundStart: () => { if(liveTts) ttsStore.beginLiveRound(live().id); },
             onText: (delta, full) => {
               clearPromptWait();
               writeText(full);
@@ -3473,7 +3474,9 @@ class ChatStore {
 
   private async completeLiveTts(charMessage: ChatMessage): Promise<void> {
     try {
-      const merged = await ttsStore.finishLiveStream();
+      const finished = await ttsStore.finishLiveStream({expectedId:charMessage.id});
+      if(finished.status==='halted' || finished.status==='cancelled') return;
+      const merged=finished.audioPath;
       if (merged) {
         charMessage.tts_audio = [merged];
         const charName = (charactersStore.activeShard as any)?.character_name || this.activeCharacter?.name || '';
@@ -3493,7 +3496,7 @@ class ChatStore {
         } catch {}
         return;
       }
-      if (ttsStore.hasLiveAudio()) {
+      if (finished.played) {
         const text = this.ttsExpandMacros(charMessage.text || '');
         if (text) ttsStore.cacheText(charMessage.id, text);
         return;

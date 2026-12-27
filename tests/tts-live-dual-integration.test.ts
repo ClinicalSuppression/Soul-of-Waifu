@@ -76,3 +76,79 @@ test('legacy single-voice requests still keep their original voice and parameter
  await synth.call(ctx,{text:'Hello.'},0,3);
  assert.deepEqual(calls.map(a=>[a[0],a[4].voice,a[4].extra]),[['Hello.','kitty',{model:'neutts-mini-1',speed:1}]]);
 });
+test('revision halt drops queued speech and owned PCM and active playback',()=>{
+ const halt=method<Function>('  private haltDualStream(','  private async runLiveSynth(',{appLogger:{warn(){}},i18n:{pick:()=>({mixedStreamStopped:()=>'',voiceTitle:'Voice'})},ttsRuntimeRu:{},ttsRuntimeEn:{},sow_toast(){}});
+ let released=0,stopped=0;
+ const ctx={liveDualHalted:false,liveSynthQueue:[{text:'stale',role:'dialogue'}],liveReadyQueue:['stale.wav'],preloaded:{},releasePcm(){released++},stopAudio(){stopped++},checkSettled(){}};
+ halt.call(ctx,'revision');
+ assert.equal(ctx.liveSynthQueue.length,0);
+ assert.equal(ctx.liveReadyQueue.length,0);
+ assert.equal(ctx.preloaded,null);
+ assert.equal(released,1);assert.equal(stopped,1);
+});
+test('total mixed parts respect the configured cap even after queue drains',()=>{
+ const flush=method<Function>('  private flushLivePending(','  private enqueueLiveSegment(',{...stream,livePhrases,TTS_STREAM_MAX_CHUNKS:150});
+ const captured:any[]=[];
+ let halted='';
+ const ctx={liveDual:true,liveDualHalted:false,liveDualEmitted:[],liveDualTotal:0,liveRaw:'One. "Two." Three.',livePending:'',liveOpts:{speak:{extra:{max_chunks:2}}},enqueueLiveSegment(text:string,role:string){captured.push({role,text});return true},haltDualStream(reason:string){halted=reason}};
+ flush.call(ctx,true);
+ assert.equal(captured.length,2);
+ assert.equal(halted,'limit');
+});
+test('new tool round resets comparison only for its owner; total and queue stay intact',()=>{
+ const round=method<Function>('  beginLiveRound(','  pushLiveText(',{});
+ const queue=[{text:'Checking.',role:'narration'}];
+ const ctx={liveDual:true,liveClosed:false,liveMessageId:'owned',liveDualHalted:false,liveRaw:'Checking.',liveDualSource:'Checking.',liveDualEmitted:queue.slice(),liveDualTotal:1,liveSynthQueue:queue};
+ round.call(ctx,'other'); assert.equal(ctx.liveRaw,'Checking.');
+ round.call(ctx,'owned'); assert.equal(ctx.liveRaw,''); assert.equal(ctx.liveDualSource,''); assert.equal(ctx.liveDualEmitted.length,0); assert.equal(ctx.liveDualTotal,1); assert.deepEqual(ctx.liveSynthQueue,queue);
+});
+test('halted finalizer cannot concatenate, persist, or suggest full replay',async()=>{
+ const fn=method<Function>('  async finishLiveStream(','  cancelLiveStream(',{ttsConcatChunks:async()=>{throw new Error('must not concatenate')},ttsDeleteMessageAudio:async()=>{},invoke:async()=>{},appLogger:{info(){},warn(){}}});
+ let combined=0;
+ const ctx={liveMessageId:'m',liveStorageId:'m_mix_123',liveEpoch:3,liveCharName:'Test',liveDual:true,liveDualHalted:'revision',livePlayDone:0,liveSynthDone:1,pcmId:'',liveChunkIndex:1,streamedMessageIds:new Set(['m']),flushLivePending(){},checkSettled(){(this as any).settleLive()},audio:null,speakingMessageId:'m'};
+ const result=await fn.call(ctx,{expectedId:'m'});
+ assert.deepEqual(result,{status:'halted',audioPath:null,played:false});
+ assert.equal(ctx.liveMessageId,null);
+});
+test('delayed PCM setup is canceled if mixed stream halts before session admission',async()=>{
+ let complete!:()=>void; const pending=new Promise<void>(r=>{complete=r}); const events:any[]=[];
+ const fn=method<Function>('  private async beginPcm(','  private checkSettled(',{invoke:async(name:string,args:unknown)=>{events.push([name,args]);if(name==='voice_begin') await pending},settingsStore:{system:{audioOutputDevice:'default'}},appLogger:{warn(){}},setInterval:()=>0});
+ const ctx={liveEpoch:4,liveDualHalted:false as boolean|string,liveVolume:100,pcmId:'',pausedMessageId:null,liveMessageId:'m'};
+ const run=fn.call(ctx,4); ctx.liveDualHalted='revision';complete();await run;
+ assert.equal(ctx.pcmId,'');assert.equal(events.at(-1)[0],'voice_control');assert.equal(events.at(-1)[1].action,'cancel');
+});
+test('halted mixed chat retains turn marker so later autospeak does not replay',async()=>{
+ const fn=method<Function>('  async finishLiveStream(','  cancelLiveStream(',{ttsConcatChunks:async()=>{throw new Error('must not concatenate')},ttsDeleteMessageAudio:async()=>{},invoke:async()=>{},appLogger:{info(){},warn(){}}});
+ const ctx={liveMessageId:'m',liveStorageId:'m_mix_123',liveEpoch:3,liveCharName:'Test',liveDual:true,liveDualHalted:'revision',livePlayDone:0,liveSynthDone:1,pcmId:'',liveChunkIndex:1,streamedMessageIds:new Set(['m']),flushLivePending(){},checkSettled(){(this as any).settleLive()},audio:null,speakingMessageId:'m'};
+ const result=await fn.call(ctx,{expectedId:'m'});
+ assert.equal(result.status,'halted');
+ assert.ok(ctx.streamedMessageIds.has('m'));
+});
+test('in-flight synthesis cannot enter playback after a revision halt or send stale queue entries',async()=>{
+ let done!:(p:string)=>void;
+ const pending=new Promise<string>(r=>{done=r});
+ let invoked=0,played=0;
+ const fn=method<Function>('  private async runLiveSynth(','  private preloaded:',{settingsStore:{system:{voiceConfig:{native:false}}},appLogger:{warn(){}},ttsDeleteMessageAudio:async()=>{}});
+ const ctx={liveSynthBusy:false,liveEpoch:1,liveMessageId:'m',liveStorageId:'m_mix_1',liveCharName:'Test',liveDual:true,liveDualHalted:false as boolean|string,liveSynthQueue:[{text:'One.',role:'narration'},{text:'Old.',role:'dialogue'}],liveReadyQueue:[],liveChunkIndex:0,liveSynthDone:0,pcmId:'',livePlayBusy:false,synthesizeLiveSegment(){invoked++;return pending},runLivePlay(){played++},checkSettled(){},runLiveSynth:()=>{}};
+ const run=fn.call(ctx);
+ ctx.liveDualHalted='revision';ctx.liveSynthQueue=[];ctx.liveReadyQueue=[];
+ done('old.wav');await run;
+ assert.equal(invoked,1);assert.equal(played,0);assert.deepEqual(ctx.liveReadyQueue,[]);
+});
+test('mixed visibility filter runs before unsafe expansion and after expanded text',()=>{
+ const func=method<Function>('  private projectMixedLive(','  beginLiveRound(',{...stream});
+ const ctx={liveExpand(x:string){assert.doesNotMatch(x,/SECRET_BEFORE/);return x+' [TOOL: lookup {"value":"SECRET_AFTER"'}};
+ const value=func.call(ctx,'Open. [TOOL: lookup {"value":"SECRET_BEFORE"',false);
+ assert.doesNotMatch(value,/SECRET_/);
+});
+test('late synthesis writes are reaped using the cancelled generation prefix only',async()=>{
+ let done!:(s:string)=>void;
+ const pending=new Promise<string>(r=>{done=r}); const cleaned:any[]=[];
+ const fn=method<Function>('  private async runLiveSynth(','  private preloaded:',{settingsStore:{system:{voiceConfig:{native:false}}},appLogger:{warn(){}},ttsDeleteMessageAudio:async(c:unknown,id:unknown)=>{cleaned.push([c,id])}});
+ const ctx={liveSynthBusy:false,liveEpoch:1,liveMessageId:'m',liveStorageId:'m_mix_old',liveCharName:'Test',liveDual:true,liveDualHalted:false,liveSynthQueue:[{text:'One.',role:'narration'}],liveChunkIndex:0,synthesizeLiveSegment(){return pending}};
+ const run=fn.call(ctx);
+ ctx.liveEpoch=2;ctx.liveStorageId='m_mix_new';ctx.liveSynthBusy=true;
+ done('old.wav');await run;
+ assert.deepEqual(cleaned,[['Test','m_mix_old']]);
+ assert.equal(ctx.liveSynthBusy,true);
+});

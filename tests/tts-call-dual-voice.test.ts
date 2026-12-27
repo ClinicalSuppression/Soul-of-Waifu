@@ -65,3 +65,12 @@ test('a cancelled completed-message call cannot finish the replacement turn',asy
  await pending; await Promise.resolve();
  assert.deepEqual([finished,stopped,toasts],[0,0,0]);
 });
+test('muting a turn before first audio settles only that owned speaking turn',()=>{
+ const a=calling.indexOf('  toggleSpeakerMute(): void'),b=calling.indexOf('  backgroundType',a);
+ assert.ok(a>=0 && b>a);
+ const run=compile<Function>(calling.slice(a,b).replace('toggleSpeakerMute(): void','function toggleSpeakerMute(): void'),{ttsStore:{stop:async()=>{}},clearTimeout:()=>{}},'toggleSpeakerMute');
+ let done=0;
+ const ctx={isSpeakerMuted:false,callTtsMessageId:'own',callLiveTtsActive:false,state:'SPEAKING',mouthOpen:0,isAudioPlaying:true,ttsWatchdog:1,onTtsPlaybackFinished(){done++}};
+ run.call(ctx);assert.equal(done,1);
+ const processing={...ctx,isSpeakerMuted:false,state:'PROCESSING',callTtsMessageId:'own'};run.call(processing);assert.equal(done,1);
+});
