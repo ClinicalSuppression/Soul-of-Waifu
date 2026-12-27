@@ -67,3 +67,12 @@ test('a JSON-string XML closer cannot expose tool arguments at any streamed pref
  const incomplete=raw.slice(0,raw.lastIndexOf('</tool_call>'));
  assert.doesNotMatch(sanitizeMixedSpeech(incomplete,true),/SECRET_MARKER|More text/);
 });
+
+test('longer and tilde Markdown blocks keep their entire contents hidden at all prefixes',()=>{
+ const backticks=String.fromCharCode(96);
+ for(const [open,inner,close] of [[backticks.repeat(4),backticks.repeat(3),backticks.repeat(4)],['~~~~','~~~','~~~~~'],[backticks.repeat(3),'~~~',backticks.repeat(4)]]){
+  const raw='Open.\n'+open+'text\nSECRET_FIRST.\n'+inner+'\nSECRET_SECOND.\n'+close+'\nAfter.';
+  for(let i=1;i<=raw.length;i++)assert.doesNotMatch(sanitizeMixedSpeech(raw.slice(0,i),false),/SECRET_/u,raw.slice(0,i));
+  assert.equal(sanitizeMixedSpeech(raw,true).replace(/\s+/g,' ').trim(),'Open. After.');
+ }
+});

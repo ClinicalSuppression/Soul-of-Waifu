@@ -74,12 +74,17 @@ test('complete mixed speech keeps its terminal quote for backend role planning',
 test('invalid dual-voice draft can close without persisting, but Save remains blocked',async()=>{
  const { readFileSync }=await import('node:fs');
  const source=readFileSync(new URL('../src/lib/components/modals/VoiceModal.svelte',import.meta.url),'utf8');
- const begin=source.indexOf('  function close() {');
+ const begin=source.indexOf('  async function close() {');
  const end=source.indexOf('  function handleKeydown',begin);
  assert.ok(begin>=0 && end>begin);
  let wrote=0,closed=0,clear=0;
- new Function('clearClip','charData','showModels','collectFields','validateDualVoiceDraft','writeMirrors','dialogStore',source.slice(begin,end)+'\nclose();')(
-  ()=>clear++,{id:'demo'},false,()=>({}),()=>false,()=>wrote++,{closeModal:()=>closed++});
+ await new Function('clearClip','charData','showModels','collectFields','validateDualVoiceDraft','writeMirrors','dialogStore','savingVoice',source.slice(begin,end)+'\nreturn close();')(
+  ()=>clear++,{id:'demo'},false,()=>({}),()=>false,()=>wrote++,{closeModal:()=>closed++},false);
  assert.equal(clear,1);assert.equal(wrote,0);assert.equal(closed,1);
  assert.match(source,/function saveSettings\(\) \{[\s\S]*?if \(!validateDualVoiceDraft\(fields\)\) return;/);
+});
+
+test('narrator draft rejects Unicode C1 controls before Save or Preview',()=>{
+ assert.equal(dualVoiceValidation({...cfg,custom_narrator_voice:'am\u0085elia'}),'invalid_voice');
+ assert.equal(dualVoiceValidation({...cfg,custom_narrator_voice:'voice\u009fID'}),'invalid_voice');
 });

@@ -10,7 +10,7 @@ import { splitTtsChunks, livePhrases } from '../utils/tts-chunks';
 import { analyzeEnvelope } from '../sowlive/voice';
 import type { SpeakParams } from '../utils/tts-model-registry';
 import { dualVoiceForMode, isDualVoice, sanitizeVoiceMarkup, voiceForSpeechRequest, permitsBrowserFallback, prepareBoundedVoiceText } from '../utils/tts-dual-voice';
-import { planLiveDualVoice, reconcileLiveDualVoice, routeLiveVoice, sanitizeMixedSpeech, LIVE_DUAL_VOICE_MAX_CHARS, type LiveVoiceRole, type LiveVoiceSegment } from '../utils/tts-live-dual-voice';
+import { planLiveDualVoice, reconcileLiveDualVoice, routeLiveVoice, sanitizeMixedSpeech, stripMixedFormattingStars, LIVE_DUAL_VOICE_MAX_CHARS, type LiveVoiceRole, type LiveVoiceSegment } from '../utils/tts-live-dual-voice';
 type LiveQueueItem = { text:string; role?:LiveVoiceRole };
 export type LiveStreamOwner={id:string;epoch:number};
 export type LiveStreamResult={status:'completed'|'empty'|'cancelled'|'halted';audioPath:string|null;played:boolean};
@@ -321,15 +321,16 @@ class TtsStore {
   private lastBackendErrToast = { msg: '', at: 0 };
 
 
-  private toastBackendError(msg: string): void {
+  private toastBackendError(msg: string, fallback = true): void {
     const short = (msg || 'unknown error').slice(0, 180);
+    const toastKey = `${fallback}:${short}`;
     const now = Date.now();
-    if (short === this.lastBackendErrToast.msg && now - this.lastBackendErrToast.at < 60_000) return;
-    this.lastBackendErrToast = { msg: short, at: now };
+    if (toastKey === this.lastBackendErrToast.msg && now - this.lastBackendErrToast.at < 60_000) return;
+    this.lastBackendErrToast = { msg: toastKey, at: now };
     try {
       const rt = i18n.pick(ttsRuntimeRu, ttsRuntimeEn);
       sow_toast(
-        rt.backendFailed(short),
+        fallback ? rt.backendFailed(short) : rt.backendFailedNoFallback(short),
         rt.voiceTitle,
         'warning',
         6000,
@@ -710,7 +711,7 @@ class TtsStore {
     if (persistentMixed && !owner?.isCurrent()) return null;
     // Sanitize before collapsing punctuation or parsing quotation roles: links and
     // tool payloads must never reach the provider in the mixed-voice path.
-    let filtered = filterVoicingText(dual ? sanitizeMixedSpeech(rawText,true) : rawText, mode, opts.customRegex);
+    let filtered = filterVoicingText(dual ? stripMixedFormattingStars(sanitizeMixedSpeech(rawText,true)) : rawText, mode, opts.customRegex);
     if (!filtered) return null;
     const extraChunks = (opts.speak?.extra ?? {}) as Record<string, unknown>;
     const extraNum = (key: string, fallback: number, min: number, max: number): number => {
@@ -781,11 +782,11 @@ class TtsStore {
         }
         const failMsg = res?.message || 'empty response';
         console.warn('[TtsStore] backend synthesis failed:', failMsg);
-        if (myEpoch === this.speakEpoch) this.toastBackendError(failMsg);
+        if (myEpoch === this.speakEpoch) this.toastBackendError(failMsg, permitsBrowserFallback(engine, requestExtra, dual));
       } catch (err) {
         const failMsg = err instanceof Error ? err.message : String(err);
         console.warn('[TtsStore] backend synthesis error:', err);
-        if (myEpoch === this.speakEpoch) this.toastBackendError(failMsg);
+        if (myEpoch === this.speakEpoch) this.toastBackendError(failMsg, permitsBrowserFallback(engine, requestExtra, dual));
       }
       if (myEpoch !== this.speakEpoch) return null;
       this.synthesizingMessageId = null;

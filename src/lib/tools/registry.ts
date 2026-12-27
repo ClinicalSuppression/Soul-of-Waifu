@@ -1227,7 +1227,8 @@ function completeToolMarkupSpans(text: string): ToolMarkupSpan[] {
       explicitToolHead.lastIndex = m.index;
       const explicitTool = m[0] === '```' && explicitToolHead.test(text);
       const inlineEnd = backticks ? inlineBacktickEnd(text, m.index, m[0].length) : null;
-      const blockEnd = ordinaryFenceEnd(text, m.index, m[0]);
+      const sameLineInline = !markdownFence && inlineEnd !== null && (firstNewline < 0 || inlineEnd <= firstNewline);
+      const blockEnd = sameLineInline ? null : ordinaryFenceEnd(text, m.index, m[0]);
       let end: number | null;
       let kind: ToolMarkupSpan['kind'] = 'code';
       if (markdownFence) {

@@ -68,3 +68,15 @@ test('streaming voice validation retains native narrator limits',()=>{
  assert.throws(()=>routeLiveVoice('kitty',{...base,narrator_voice:'a\u0001b'},'narration'));
  assert.throws(()=>routeLiveVoice('kitty',{...base,rvc_enabled:true},'dialogue'));
 });
+
+test('append-only trailing punctuation and closers never revise emitted speech',()=>{
+ for(const raw of ['((Yes.)) Next.','[[Yes!]] Next.','"((Yes?!)) More." Then.']){
+  const emitted:ReturnType<typeof planLiveDualVoice>=[];
+  for(let i=1;i<=raw.length;i++){
+   const update=reconcileLiveDualVoice(emitted,planLiveDualVoice(raw.slice(0,i),false));
+   assert.equal(update.conflict,false,raw.slice(0,i));emitted.push(...update.ready);
+  }
+  assert.equal(reconcileLiveDualVoice(emitted,planLiveDualVoice(raw,true)).conflict,false);
+ }
+ assert.deepEqual(planLiveDualVoice('((Yes.)) Next',false),[n('((Yes.))')]);
+});

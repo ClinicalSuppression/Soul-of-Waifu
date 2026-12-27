@@ -18,7 +18,7 @@ export function planLiveDualVoice(raw: string, final: boolean, phrases: typeof l
   const out: LiveVoiceSegment[] = [];
   let quote = '', span = '', escaped = false, lineStart = true;
   const emit = (finished: boolean) => {
-    const stable = finished ? span : span.replace(/[.!?\u2026;:\n]+$/u, '');
+    const stable = finished ? span : span.replace(/[.!?\u2026;:\n]+[)\]]*$/u, '');
     for (const text of phrases(stable, finished).ready) {
       if (/[\p{L}\p{N}]/u.test(text)) out.push({role:quote ? 'dialogue':'narration',text});
     }
@@ -70,6 +70,19 @@ export function planLiveDualVoice(raw: string, final: boolean, phrases: typeof l
     else if(!/\s/u.test(c)) lineStart=false;
   }
   emit(final);
+  return out;
+}
+
+/** Match live asterisk cleanup without consuming escapes on actual quotes. */
+export function stripMixedFormattingStars(text:string):string {
+  let out='',escaped=false;
+  for(const c of text){
+    if(c==='*'){
+      if(escaped)out=out.slice(0,-1);
+      escaped=false;continue;
+    }
+    out+=c;escaped=c==='\\'?!escaped:false;
+  }
   return out;
 }
 
@@ -203,14 +216,35 @@ export function sanitizeMixedSpeech(text:string, final:boolean, depth=0):string 
       if(specialHandled)continue;
       if(!final && partialSpecialOpener(text,i))break;
     }
-    if(text[i]==='`'){
-      const rest=text.slice(i);
-      if(rest.startsWith('```')){
-        const close=text.indexOf('```',i+3);
-        if(close<0) break;
-        out+=' ';i=close+3;continue;
+    if(text[i]==='`' || text[i]==='~'){
+      const marker=text[i];
+      let lineStart=i;
+      while(lineStart>0&&i-lineStart<3&&/[ \t]/.test(text[lineStart-1]))lineStart--;
+      const atLineStart=lineStart===0||text[lineStart-1]==='\n';
+      let openingEnd=i+1;
+      while(text[openingEnd]===marker)openingEnd++;
+      const length=openingEnd-i;
+      if(length>=3 && (marker==='`'||atLineStart)){
+        const newline=atLineStart?text.indexOf('\n',openingEnd):-1;
+        const blockFence=atLineStart&&(marker==='~'||!text.slice(openingEnd,newline<0?text.length:newline).includes('`'));
+        if(blockFence){
+          if(newline<0)break;
+          const closing=new RegExp('^[ \\t]{0,3}'+marker+'{'+length+',}[ \\t]*\\r?$','gm');
+          closing.lastIndex=newline+1;
+          const close=closing.exec(text);
+          if(!close||(!final&&closing.lastIndex===text.length))break;
+          out+=' ';i=closing.lastIndex;continue;
+        }
+        // Preserve the pre-existing inline triple-delimiter syntax while
+        // matching the full run instead of a shorter delimiter inside it.
+        const runs=/`+/g;runs.lastIndex=openingEnd;
+        let close:RegExpExecArray|null;
+        do{close=runs.exec(text)}while(close&&close[0].length!==length);
+        if(!close)break;
+        out+=' ';i=runs.lastIndex;continue;
       }
-      if(!final && /^\x60{1,2}$/.test(rest)) break;
+      if(!final && openingEnd===text.length && (marker==='`'||atLineStart))break;
+      out+=text.slice(i,openingEnd);i=openingEnd;continue;
     }
     if(text[i]==='<'){
       const rest=text.slice(i);

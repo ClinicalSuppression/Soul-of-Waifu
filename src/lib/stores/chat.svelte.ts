@@ -3434,6 +3434,7 @@ class ChatStore {
       const translatorOn = resolveTranslateEngine(sys?.translatorEngine) !== null;
       const targetLang = normalizeTranslateTarget(sys?.translatorTargetLang);
       const voiceOf = { ...(this.activeCharacter as any), ...(shard || {}) };
+      const audioOrigin = shard?.character_name || this.activeCharacter?.name || charMessage.senderName;
       void ttsStore.speakMessage(charMessage.senderName, charMessage.id, text, {
         voiceType: shard?.voice_type || (this.activeCharacter as any)?.voice_type,
         mode: sys?.ttsVoicingMode || 'Voice Everything',
@@ -3451,7 +3452,7 @@ class ChatStore {
             const b64 = await readFileBase64(entry, 24 * 1024 * 1024);
             void broadcastWebBridgeEvent('audio', {
               data: b64,
-              character: this.activeCharacter?.name || charMessage.senderName,
+              character: audioOrigin,
               message_id: charMessage.id,
             });
           } catch {}

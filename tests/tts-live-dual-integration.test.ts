@@ -1002,3 +1002,232 @@ test('full mixed same-message playback persists via owner; ephemeral and single 
   }
  }
 });
+
+test('complete mixed speech removes escaped formatting stars without changing quote escapes',async()=>{
+ const calls:string[]=[];
+ const speak=method<Function>('  async speakMessage(','  async replayMessage(',{
+  ...dual,...stream,filterVoicingText:(s:string)=>s.replace(/\*/g,''),splitTtsChunks:()=>[],clampVolume:()=>100,isTauri:()=>true,
+  ttsSpeak:async(text:string)=>{calls.push(text);return {success:false,message:'synthetic'}},appLogger:{info(){}},console:{warn(){}}
+ });
+ const ctx={speakEpoch:0,browserEpoch:0,cancelLiveStream(){},cacheText(){},stopAudio(){},synthesizingMessageId:null,toastBackendError(){},speakBrowser(){return false}};
+ const raw='\\*"Hello."\\* She wrote \\"literal\\".';
+ await speak.call(ctx,'Test','m',raw,{...opts,persist:false});
+ assert.equal(calls[0],'"Hello." She wrote \\"literal\\".');
+ await speak.call(ctx,'Test','m',raw,{speak:{engine:'Custom',voice:'kitty',extra:{}},persist:false});
+ assert.equal(calls[1],raw.replace(/\*/g,''));
+});
+
+test('backend failure wording matches whether a system voice will be attempted',async()=>{
+ const messages:any[]=[];let browser=0;
+ const speak=method<Function>('  async speakMessage(','  async replayMessage(',{
+  ...dual,...stream,filterVoicingText:(s:string)=>s,splitTtsChunks:()=>[],clampVolume:()=>100,isTauri:()=>true,
+  ttsSpeak:async()=>({success:false,message:'synthetic'}),appLogger:{info(){}},console:{warn(){}}
+ });
+ const ctx={speakEpoch:0,browserEpoch:0,cancelLiveStream(){},cacheText(){},stopAudio(){},synthesizingMessageId:null,toastBackendError(...args:any[]){messages.push(args)},speakBrowser(){browser++;return true}};
+ await speak.call(ctx,'Test','m','Hello.',{...opts,persist:false});
+ await speak.call(ctx,'Test','m','Hello.',{speak:{engine:'Custom',voice:'kitty',extra:{}},persist:false});
+ assert.deepEqual(messages,[['synthetic',false],['synthetic',true]]);assert.equal(browser,1);
+});
+
+test('voice settings invalidate every target shard audio reference before deletion and replay',async()=>{
+ const modal=fs.readFileSync(new URL('../src/lib/components/modals/VoiceModal.svelte',import.meta.url),'utf8');
+ const a=modal.indexOf('  async function persistVoiceFields('),b=modal.indexOf('  let isPreviewing',a);
+ const js=ts.transpileModule(modal.slice(a,b),{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.None}}).outputText;
+ const source=fs.readFileSync(new URL('../src/lib/stores/characters.svelte.ts',import.meta.url),'utf8');
+ const h=source.indexOf('function clearShardMessageAudio('),j=source.indexOf('function shardMessageAudioMatches(',h);
+ const c=source.indexOf('  async persistVoiceSettings('),d=source.indexOf('  async attachLiveMessageAudioIfCurrent(',c);
+ const storeJs=ts.transpileModule(source.slice(h,j)+source.slice(c,d).trim().replace(/^async persistVoiceSettings\(/,'async function persistVoiceSettings('),{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.None}}).outputText;
+ const old=()=>({character_name:'Target',current_chat:'a',chats:{a:{chat_content:{m:{tts_audio:['old.wav'],extra:{tts_audio:['old.wav'],other:1}}}},b:{chat_content:{m:{extra:{tts_audio:['old2.wav'],other:2}}}}}});
+ const active=old(),saved:any[]=[];const ui={tts_audio:['old.wav']};let deleted=0,stopped=0;
+ const storeDeps={isTauri:()=>true,saveCharacterShard:async(name:string,shard:unknown)=>{assert.equal(name,'Target');saved.push(structuredClone(shard))},ttsDeleteCharacterAudio:async()=>{assert.equal(saved.length,1);deleted++}};
+ const storeFn=new Function(...Object.keys(storeDeps),storeJs+'\nreturn persistVoiceSettings')(...Object.values(storeDeps));
+ const charactersStore={activeShard:active,resolveShardName(){return this.activeShard.character_name},enqueueWrite(op:()=>Promise<unknown>){return op()},refreshMeta(){},persistVoiceSettings:storeFn};
+ const chatStore={activeCharacter:{name:'Target',id:'Target'},messages:[ui],updateCharacter(){}};
+ const deps={charactersStore,chatStore,ttsStore:{stop:async()=>{stopped++}},isTauri:()=>true,console:{warn(){}}};
+ const run=new Function(...Object.keys(deps),js+'\nreturn persistVoiceFields')(...Object.values(deps));
+ await run('Target','Target',{custom_narrator_voice:'new'},true);
+ for(const shard of [active,...saved])for(const chat of Object.values(shard.chats) as any[]){assert.equal(chat.chat_content.m.tts_audio,undefined);assert.equal(chat.chat_content.m.extra.tts_audio,undefined);assert.ok(chat.chat_content.m.extra.other);}
+ assert.deepEqual(ui.tts_audio,[]);assert.equal(deleted,1);assert.equal(stopped,1);
+ // Persistence failure must not clear either the live references or files.
+ const failed=old();let rejectedDelete=0;
+ const failDeps={...storeDeps,saveCharacterShard:async()=>{throw Error('write rejected')},ttsDeleteCharacterAudio:async()=>{rejectedDelete++}};
+ const failFn=new Function(...Object.keys(failDeps),storeJs+'\nreturn persistVoiceSettings')(...Object.values(failDeps));
+ await assert.rejects(()=>failFn.call({...charactersStore,activeShard:failed},'Target',{},true));
+ assert.deepEqual(failed.chats.a.chat_content.m.tts_audio,['old.wav']);assert.equal(rejectedDelete,0);
+ // A selected-character switch during the native save cannot clear the
+ // newly selected character's UI or shard; only Target's saved data changes.
+ const oldTarget=old(),other={...old(),character_name:'Other'}; const otherUi={tts_audio:['other.wav']};
+ let release!:()=>void,submitted!:(value:void)=>void;
+ const blocked=new Promise<void>(r=>{release=r}),submission=new Promise<void>(r=>{submitted=r});
+ let savedTarget:any; const cleanup:string[]=[];
+ const delayedDeps={...storeDeps,saveCharacterShard:async(name:string,shard:unknown)=>{assert.equal(name,'Target');savedTarget=structuredClone(shard);submitted();await blocked},ttsDeleteCharacterAudio:async(name:string)=>{cleanup.push(name)}};
+ const delayedFn=new Function(...Object.keys(delayedDeps),storeJs+'\nreturn persistVoiceSettings')(...Object.values(delayedDeps));
+ charactersStore.activeShard=oldTarget;charactersStore.persistVoiceSettings=delayedFn;
+ const pending=run('Target','Target',{custom_narrator_voice:'another'},true);await submission;
+ charactersStore.activeShard=other;chatStore.activeCharacter={name:'Other',id:'Other'};chatStore.messages=[otherUi];release();await pending;
+ assert.equal(savedTarget.chats.a.chat_content.m.tts_audio,undefined);assert.deepEqual(cleanup,['Target']);
+ assert.deepEqual(other.chats.a.chat_content.m.tts_audio,['old.wav']);assert.deepEqual(otherUi.tts_audio,['other.wav']);
+});
+
+test('same-line triple code spans do not search each remaining line for a block closer',()=>{
+ const registry=fs.readFileSync(new URL('../src/lib/tools/registry.ts',import.meta.url),'utf8');
+ const a=registry.indexOf('function extractBalancedObject('),b=registry.indexOf('export function voiceCallableTools(',a);
+ const raw=registry.slice(a,b).replaceAll('export function','function').replace('export interface','interface').replace('function ordinaryFenceEnd(text: string, start: number, opening: string): number | null {','function ordinaryFenceEnd(text: string, start: number, opening: string): number | null { searches++;');
+ const js=ts.transpileModule(raw,{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.None}}).outputText;
+ const probe=new Function('findHiddenXmlClose','stripToolXmlBlocks','ownSpec','externalTools','let searches=0;\n'+js+'\nreturn {parse:parseToolCalls,strip:stripToolCalls,searches:()=>searches}')(stream.findHiddenXmlClose,stream.stripToolXmlBlocks,(n:string)=>n==='get_system_info',[]);
+ const input=('See '+String.fromCharCode(96).repeat(3)+'[TOOL:get_system_info]'+String.fromCharCode(96).repeat(3)+' now.\n').repeat(1000);
+ assert.deepEqual(probe.parse(input),[]);assert.equal(probe.strip(input),input.trim());assert.equal(probe.searches(),0);
+});
+
+test('full-message web bridge audio keeps the original character after async read',async()=>{
+ const source=fs.readFileSync(new URL('../src/lib/stores/chat.svelte.ts',import.meta.url),'utf8');
+ const a=source.indexOf('  private autoSpeakCharacter('),b=source.indexOf('  private ttsSpeakOptsFor(',a);
+ const raw=source.slice(a,b).trim().replace(/^private autoSpeakCharacter\(/,'function autoSpeakCharacter(').replace("const { readFileBase64 } = await import('../ipc');",'');
+ const js=ts.transpileModule(raw,{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.None}}).outputText;
+ let free!:(value:string)=>void,started!:(value:void)=>void;
+ const pending=new Promise<string>(r=>{free=r}),reading=new Promise<void>(r=>{started=r});const bridge:any[]=[];
+ const ctx={activeCharacter:{name:'Original'},activePersona:{name:'User'},captureMixedAudioOwner(){return {characterName:'Original'}}};
+ const deps={settingsStore:{system:{ttsAutoSpeak:true}},charactersStore:{activeShard:{character_name:'Original',current_chat:'a',current_text_to_speech:'Custom'}},applyMacros:(x:string)=>x,resolveTranslateEngine:()=>null,normalizeTranslateTarget:()=>'',buildSpeakParams:()=>({}),ttsStore:{speakMessage:async()=> 'synthetic.wav',cacheText(){}},readFileBase64:()=>{started();return pending},broadcastWebBridgeEvent:(...args:any[])=>bridge.push(args),appLogger:{warn(){}},shortErr:String};
+ const speak=new Function(...Object.keys(deps),js+'\nreturn autoSpeakCharacter')(...Object.values(deps));
+ speak.call(ctx,{id:'one',senderName:'Original',text:'Hi.'});await reading;ctx.activeCharacter={name:'Other'};free('audio');await new Promise(r=>setImmediate(r));
+ assert.deepEqual(bridge,[['audio',{data:'audio',character:'Original',message_id:'one'}]]);
+});
+
+test('browser voice save rejects quota failure without clearing active audio or UI mirrors',async()=>{
+ const source=fs.readFileSync(new URL('../src/lib/stores/characters.svelte.ts',import.meta.url),'utf8');
+ const h=source.indexOf('function clearShardMessageAudio('),j=source.indexOf('function shardMessageAudioMatches(',h);
+ const a=source.indexOf('function readMirror('),b=source.indexOf('export function getMirrorShard(',a);
+ const c=source.indexOf('  async persistVoiceSettings('),d=source.indexOf('  async attachLiveMessageAudioIfCurrent(',c);
+ const storeJs=ts.transpileModule(source.slice(h,j)+source.slice(a,b)+source.slice(c,d).trim().replace(/^async persistVoiceSettings\(/,'async function persistVoiceSettings('),{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.None}}).outputText;
+ const modal=fs.readFileSync(new URL('../src/lib/components/modals/VoiceModal.svelte',import.meta.url),'utf8');
+ const start=modal.indexOf('  async function persistVoiceFields('),end=modal.indexOf('  let isPreviewing',start);
+ const modalJs=ts.transpileModule(modal.slice(start,end),{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.None}}).outputText;
+ for(const mode of ['quota','unavailable','success']){
+  const shard={character_name:'Target',custom_narrator_voice:'old',chats:{a:{chat_content:{m:{tts_audio:['old.wav'],extra:{tts_audio:['old.wav'],other:1}}}}}};
+  let stored=JSON.stringify({index:{version:2,character_list:{}},shards:{Target:shard}}),writes=0,refreshed=0,deleted=0;
+  const original=stored;
+  const localStorage=mode==='unavailable'?undefined:{getItem:()=>stored,setItem(_key:string,value:string){writes++;if(mode==='quota')throw new Error('QuotaExceededError');stored=value}};
+  const deps={localStorage,SHARDS_MIRROR_KEY:'fixture',console:{warn(){}},isTauri:()=>false,ttsDeleteCharacterAudio:async()=>{deleted++}};
+  const persist=new Function(...Object.keys(deps),storeJs+'\nreturn persistVoiceSettings')(...Object.values(deps));
+  const ctx={activeShard:shard,resolveShardName:()=> 'Target',enqueueWrite:(op:()=>Promise<unknown>)=>op(),refreshMeta(){refreshed++},persistVoiceSettings:persist};
+  const rawUi={tts_audio:['old.wav']};let stops=0,updates=0;
+  const md={charactersStore:ctx,chatStore:{activeCharacter:{name:'Target',id:'Target'},messages:[rawUi],updateCharacter(){updates++}},ttsStore:{stop:async()=>{stops++}},isTauri:()=>false,console:{warn(){}}};
+  const run=new Function(...Object.keys(md),modalJs+'\nreturn persistVoiceFields')(...Object.values(md));
+  const result=await run('Target','Target',{custom_narrator_voice:'new'},true);
+  assert.equal(stops,mode==='success'?1:0);assert.equal(updates,mode==='success'?1:0);assert.deepEqual(rawUi.tts_audio,mode==='success'?[]:['old.wav']);
+  assert.equal(result,mode==='success',mode);
+  assert.equal(shard.custom_narrator_voice,mode==='success'?'new':'old',mode);
+  assert.deepEqual(shard.chats.a.chat_content.m.tts_audio,mode==='success'?undefined:['old.wav'],mode);
+  assert.deepEqual(shard.chats.a.chat_content.m.extra.tts_audio,mode==='success'?undefined:['old.wav'],mode);
+  assert.equal(refreshed,mode==='success'?1:0);assert.equal(deleted,0);
+  if(mode!=='success')assert.equal(stored,original);
+  else assert.equal(JSON.parse(stored).shards.Target.chats.a.chat_content.m.extra.tts_audio,undefined);
+  assert.equal(writes,mode==='unavailable'?0:1);
+ }
+});
+
+test('voice settings Save does not update UI or announce success when persistence fails',async()=>{
+ const modal=fs.readFileSync(new URL('../src/lib/components/modals/VoiceModal.svelte',import.meta.url),'utf8');
+ const a=modal.indexOf('  async function writeMirrors('),b=modal.indexOf('  function validateDualVoiceDraft(',a);
+ const c=modal.indexOf('  async function saveSettings('),d=modal.indexOf('  async function close()',c);
+ const raw=modal.slice(a,b)+modal.slice(c,d);
+ const js=ts.transpileModule(raw,{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.None}}).outputText;
+ let uiWrites=0,closed=0,saved=false;const toasts:string[]=[];const charData={id:'Target',name:'Target',custom_narrator_voice:'old'};
+ const lib={...charData},fields={custom_narrator_voice:'new'};
+ const deps={charData,showModels:false,dualVoiceCacheChanged:()=>true,chatStore:{updateCharacter(){uiWrites++}},charactersStore:{characters:[lib]},persistVoiceFields:async()=>saved,collectFields:()=>fields,validateDualVoiceDraft:()=>true,sow_toast:(_msg:string,_title:string,level:string)=>toasts.push(level),t:{toasts:{voiceSaved:'{name} saved',voiceSaveFailed:'Save failed',ttsSettingsTitle:'Voice'}},dialogStore:{closeModal(){closed++},activeModal:{type:'voice'}}};
+ const save=new Function(...Object.keys(deps),'let savingVoice=false;\n'+js+'\nreturn saveSettings')(...Object.values(deps));
+ await save();assert.equal(charData.custom_narrator_voice,'old');assert.equal(lib.custom_narrator_voice,'old');assert.equal(uiWrites,0);assert.equal(closed,0);assert.deepEqual(toasts,['warning']);
+ saved=true;await save();assert.equal(charData.custom_narrator_voice,'new');assert.equal(lib.custom_narrator_voice,'new');assert.equal(closed,1);assert.deepEqual(toasts,['warning','success']);
+});
+
+test('valid close-time save keeps the draft open until persistence is confirmed',async()=>{
+ const source=fs.readFileSync(new URL('../src/lib/components/modals/VoiceModal.svelte',import.meta.url),'utf8');
+ const a=source.indexOf('  async function saveSettings('),b=source.indexOf('  function handleKeydown(',a);
+ const js=ts.transpileModule(source.slice(a,b),{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.None}}).outputText;
+ for(const scenario of ['failed','success','invalid','navigation']){
+  let resolve!:(saved:boolean)=>void;const pending=new Promise<boolean>(r=>{resolve=r});let writes=0,closed=0,clips=0;const toasts:string[]=[];
+  const charData={id:'Target',name:'Target'},dialogStore={activeModal:{type:'voice'},closeModal(){closed++}};
+  const deps={charData,dialogStore,showModels:false,collectFields:()=>({}),validateDualVoiceDraft:()=>scenario!=='invalid',writeMirrors:()=>{writes++;return pending},clearClip(){clips++},sow_toast:(_m:string,_t:string,kind:string)=>toasts.push(kind),t:{toasts:{voiceSaveFailed:'Save failed',voiceSaved:'{name} saved',ttsSettingsTitle:'Voice'}},console:{warn(){}}};
+  const {close}=new Function(...Object.keys(deps),'let savingVoice=false;\n'+js+'\nreturn {close}')(...Object.values(deps));
+  const result=close();
+  if(scenario==='invalid'){await result;assert.equal(writes,0);assert.equal(closed,1);assert.equal(clips,1);continue;}
+  assert.equal(writes,1,scenario);assert.equal(closed,0,scenario);assert.equal(clips,0,scenario);
+  if(scenario==='navigation')dialogStore.activeModal.type='other';
+  resolve(scenario!=='failed');await result;
+  assert.equal(closed,scenario==='success'?1:0,scenario);assert.equal(clips,scenario==='success'?1:0,scenario);
+  assert.deepEqual(toasts,scenario==='failed'?['warning']:[]);
+ }
+});
+
+test('explicit Save and close-time save share one pending transaction without premature dismissal',async()=>{
+ const source=fs.readFileSync(new URL('../src/lib/components/modals/VoiceModal.svelte',import.meta.url),'utf8');
+ const a=source.indexOf('  async function saveSettings('),b=source.indexOf('  function handleKeydown(',a);
+ assert.match(source,/inert=\{savingVoice\}/);assert.match(source,/onclick=\{cancel\}/);
+ const js=ts.transpileModule(source.slice(a,b),{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.None}}).outputText;
+ for(const first of ['saveSettings','close']){
+  let finish!:(saved:boolean)=>void;let pending=new Promise<boolean>(r=>{finish=r});let writes=0,closed=0;const toasts:string[]=[];
+  const deps={charData:{id:'Target',name:'Target'},showModels:false,collectFields:()=>({}),validateDualVoiceDraft:()=>true,writeMirrors:()=>{writes++;return pending},clearClip(){},sow_toast:(_m:string,_t:string,kind:string)=>toasts.push(kind),t:{toasts:{voiceSaveFailed:'Save failed',voiceSaved:'{name} saved',ttsSettingsTitle:'Voice'}},dialogStore:{activeModal:{type:'voice'},closeModal(){closed++}},console:{warn(){}}};
+  const f=new Function(...Object.keys(deps),'let savingVoice=false;\n'+js+'\nreturn {saveSettings,close,cancel}')(...Object.values(deps));
+  const run=f[first]();await f.close();await f.saveSettings();f.cancel();assert.equal(writes,1,first);assert.equal(closed,0,first);
+  finish(false);await run;assert.equal(closed,0,first);assert.deepEqual(toasts,['warning']);
+  pending=new Promise<boolean>(r=>{finish=r});const retry=f.close();assert.equal(writes,2);assert.equal(closed,0);finish(true);await retry;assert.equal(closed,1);
+  f.cancel();assert.equal(closed,2);assert.equal(writes,2);
+ }
+});
+
+test('simultaneously mounted modal Escape handlers cannot dismiss an unrelated pending voice save',async()=>{
+ const app=fs.readFileSync(new URL('../src/App.svelte',import.meta.url),'utf8');
+ for(const name of ['VoiceModal','ExpressionsModal','AboutModal'])assert.ok(app.includes(`<${name} />`));
+ const source=fs.readFileSync(new URL('../src/lib/components/modals/VoiceModal.svelte',import.meta.url),'utf8');
+ const a=source.indexOf('  async function saveSettings('),b=source.indexOf('</script>',a);
+ const voiceJs=ts.transpileModule(source.slice(a,b),{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.None}}).outputText;
+ function other(name:string,dialogStore:any,open:boolean){
+  const src=fs.readFileSync(new URL(`../src/lib/components/modals/${name}.svelte`,import.meta.url),'utf8');
+  const a=src.indexOf('  function close()'),b=src.indexOf('\n  }',src.indexOf('  function handleKeydown(',a))+4;
+  const js=ts.transpileModule(src.slice(a,b),{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.None}}).outputText;
+  return new Function('dialogStore','isOpen',js+'\nreturn handleKeydown')(dialogStore,open);
+ }
+ for(const mode of ['failure','success','hidden voice expressions','hidden voice about']){
+  let complete!:(saved:boolean)=>void;const pending=new Promise<boolean>(r=>{complete=r});let writes=0,closed=0;const toasts:string[]=[];
+  const dialogStore={activeModal:{type:mode.startsWith('hidden voice')?mode.split(' ').at(-1):'voice'},closeModal(){closed++;this.activeModal={type:'none'}}};
+  const deps={isOpen:!mode.startsWith('hidden voice'),charData:{id:'Target',name:'Target'},showModels:false,collectFields:()=>({}),validateDualVoiceDraft:()=>true,writeMirrors:()=>{writes++;return pending},clearClip(){},sow_toast:(_m:string,_t:string,kind:string)=>toasts.push(kind),t:{toasts:{voiceSaveFailed:'Save failed',voiceSaved:'{name} saved',ttsSettingsTitle:'Voice'}},dialogStore,console:{warn(){}}};
+  const voice=new Function(...Object.keys(deps),'let savingVoice=false;\n'+voiceJs+'\nreturn {saveSettings,handleKeydown}')(...Object.values(deps));
+  const expr=other('ExpressionsModal',dialogStore,mode==='hidden voice expressions'),about=other('AboutModal',dialogStore,mode==='hidden voice about');
+  const event={key:'Escape'};
+  if(mode.startsWith('hidden voice')){voice.handleKeydown(event);assert.equal(writes,0);assert.equal(closed,0);expr(event);about(event);assert.equal(closed,1);continue;}
+  const save=voice.saveSettings();voice.handleKeydown(event);expr(event);about(event);assert.equal(writes,1);assert.equal(closed,0,mode);assert.equal(dialogStore.activeModal.type,'voice');
+  complete(mode==='success');await save;assert.equal(closed,mode==='success'?1:0);assert.deepEqual(toasts,[mode==='success'?'success':'warning']);
+ }
+});
+
+test('voice save refuses unreadable or malformed whole-mirror storage and preserves unrelated characters and index',async()=>{
+ const source=fs.readFileSync(new URL('../src/lib/stores/characters.svelte.ts',import.meta.url),'utf8');
+ const h=source.indexOf('function clearShardMessageAudio('),j=source.indexOf('function shardMessageAudioMatches(',h);
+ const a=source.indexOf('function readMirror('),b=source.indexOf('export function getMirrorShard(',a);
+ const c=source.indexOf('  async persistVoiceSettings('),d=source.indexOf('  async attachLiveMessageAudioIfCurrent(',c);
+ const js=ts.transpileModule(source.slice(h,j)+source.slice(a,b)+source.slice(c,d).trim().replace(/^async persistVoiceSettings\(/,'async function persistVoiceSettings('),{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.None}}).outputText;
+ const modal=fs.readFileSync(new URL('../src/lib/components/modals/VoiceModal.svelte',import.meta.url),'utf8');
+ const start=modal.indexOf('  async function persistVoiceFields('),end=modal.indexOf('  let isPreviewing',start);
+ const modalJs=ts.transpileModule(modal.slice(start,end),{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.None}}).outputText;
+ for(const mode of ['read throws','invalid JSON','empty string','missing index','malformed index','malformed list','malformed index entry','malformed shard','malformed index version','malformed shards','null root','valid A+B','missing A index','absent']){
+  const aShard={character_name:'A',character_avatar:'avatar-a',custom_narrator_voice:'old',chats:{a:{chat_content:{m:{tts_audio:['old.wav'],extra:{tts_audio:['old.wav'],keep:1}}}}}};
+  const bShard={character_name:'B',custom_narrator_voice:'other',chats:{b:{chat_content:{m:{tts_audio:['other.wav']}}}}};
+  const index={version:2,character_list:{A:{__shard__:'mirror:A',character_avatar:'avatar-a'},B:{__shard__:'mirror:B',character_avatar:'avatar-b'}},keep:'index-extra'};
+  const whole:any={index,shards:{A:aShard,B:bShard},keep:'root-extra'};
+  if(mode==='missing index')delete whole.index;if(mode==='malformed index')whole.index=[];if(mode==='malformed list')whole.index.character_list=[];if(mode==='malformed shards')whole.shards=[];if(mode==='malformed index entry')whole.index.character_list.B='not an object';if(mode==='malformed shard')whole.shards.B=null;if(mode==='malformed index version')whole.index.version='broken';if(mode==='missing A index')delete whole.index.character_list.A;
+  let stored:string|null=mode==='invalid JSON'?'{bad':mode==='empty string'?'':mode==='null root'?'null':mode==='absent'?null:JSON.stringify(whole);const original=stored;
+  let writes=0,refresh=0,deleted=0;
+  const localStorage={getItem(){if(mode==='read throws')throw Error('read temporarily unavailable');return stored},setItem(_key:string,value:string){writes++;stored=value}};
+  const deps={localStorage,SHARDS_MIRROR_KEY:'fixture',console:{warn(){}},isTauri:()=>false,ttsDeleteCharacterAudio:async()=>{deleted++}};
+  const persist=new Function(...Object.keys(deps),js+'\nreturn persistVoiceSettings')(...Object.values(deps));
+  const ctx={activeShard:aShard,resolveShardName:()=> 'A',enqueueWrite:(op:()=>Promise<unknown>)=>op(),refreshMeta(){refresh++},persistVoiceSettings:persist};
+  const rawUi={tts_audio:['old.wav']};let stops=0,updates=0;
+  const md={charactersStore:ctx,chatStore:{activeCharacter:{name:'A',id:'A'},messages:[rawUi],updateCharacter(){updates++}},ttsStore:{stop:async()=>{stops++}},isTauri:()=>false,console:{warn(){}}};
+  const run=new Function(...Object.keys(md),modalJs+'\nreturn persistVoiceFields')(...Object.values(md));
+  const result=await run('A','A',{custom_narrator_voice:'new'},true);const good=['valid A+B','missing A index','absent'].includes(mode);
+  assert.equal(result,good,mode);assert.equal(stops,good?1:0,mode);assert.equal(updates,good?1:0,mode);assert.deepEqual(rawUi.tts_audio,good?[]:['old.wav'],mode);assert.equal(writes,good?1:0,mode);assert.equal(refresh,good?1:0,mode);assert.equal(deleted,0);assert.equal(aShard.custom_narrator_voice,good?'new':'old');
+  if(!good){assert.equal(stored,original,mode);assert.deepEqual(aShard.chats.a.chat_content.m.tts_audio,['old.wav']);continue;}
+  const saved=JSON.parse(stored!);assert.equal(saved.index.character_list.A.__shard__,'mirror:A');assert.equal(saved.shards.A.custom_narrator_voice,'new');assert.equal(saved.shards.A.chats.a.chat_content.m.extra.tts_audio,undefined);
+  if(mode!=='absent'){assert.deepEqual(saved.shards.B,bShard);assert.deepEqual(saved.index.character_list.B,index.character_list.B);assert.equal(saved.index.keep,'index-extra');assert.equal(saved.keep,'root-extra');}
+ }
+});

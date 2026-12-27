@@ -11,7 +11,7 @@ export function dualVoiceValidation(config:CustomDualVoiceConfig): DualVoiceIssu
   if (config.custom_dual_voice_enabled !== true) return null;
   const primary = typeof config.custom_voice === 'string' ? config.custom_voice.trim() : '';
   const narrator = typeof config.custom_narrator_voice === 'string' ? config.custom_narrator_voice.trim() : '';
-  if (!primary || !narrator || primary === narrator || [...narrator].length > 256 || /[\x00-\x1f\x7f]/.test(narrator)) return 'invalid_voice';
+  if (!primary || !narrator || primary === narrator || [...narrator].length > 256 || /\p{Cc}/u.test(narrator)) return 'invalid_voice';
   if (config.rvc_enabled === true && typeof config.rvc_file === 'string' && config.rvc_file.trim()) return 'rvc';
   return null;
 }

@@ -160,6 +160,7 @@ export interface ModalVoiceTranslations {
   };
   toasts: {
     voiceSaved: string;
+    voiceSaveFailed: string;
     ttsSettingsTitle: string;
     downloadDone: string;
     downloadFail: string;
@@ -330,6 +331,7 @@ export const ruModalVoice: ModalVoiceTranslations = {
   },
   toasts: {
     voiceSaved: 'Настройки голоса для «{name}» успешно сохранены!',
+    voiceSaveFailed: 'Не удалось сохранить настройки голоса. Прежние настройки сохранены.',
     ttsSettingsTitle: 'Настройки TTS',
     downloadDone: 'Модель «{name}» загружена',
     downloadFail: 'Не удалось скачать модель: {error}',
@@ -500,6 +502,7 @@ export const enModalVoice: ModalVoiceTranslations = {
   },
   toasts: {
     voiceSaved: 'Voice settings for "{name}" saved!',
+    voiceSaveFailed: 'Unable to save voice settings. Previous settings were kept.',
     ttsSettingsTitle: 'Voice Settings',
     downloadDone: 'Model "{name}" downloaded',
     downloadFail: 'Model download failed: {error}',
