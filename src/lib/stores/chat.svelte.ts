@@ -1,3 +1,4 @@
+import { dualVoiceFormattingBlocks } from '../utils/tts-live-dual-voice';
 import type { ChatMessage, MessageSender, InputMode, DiceRollResult } from '../types/chat';
 import { charactersStore, compareShardMessages } from './characters.svelte';
 import { dialogStore } from './dialog.svelte';
@@ -960,7 +961,7 @@ class ChatStore {
       imageAttachments: previewAtt.images.length > 0 ? previewAtt.images : undefined,
       lorebooks: userData?.lorebooks || {},
       directorNote: note,
-      extraSystemBlocks: [...memoryBlocks],
+      extraSystemBlocks: [...memoryBlocks, ...dualVoiceFormattingBlocks({ ...char, ...(shard || {}) }, settingsStore.system.ttsVoicingMode)],
       toolSystemBlock: (() => {
         if (!settingsStore.tools?.enableToolCalling) return '';
         const toolBlock = buildToolCapabilitiesPrompt(resolveEnabledTools());
@@ -2609,7 +2610,7 @@ class ChatStore {
       imageAttachments: sendAtt?.images && sendAtt.images.length > 0 ? sendAtt.images : undefined,
       lorebooks: userData?.lorebooks || {},
       directorNote: directorNote || '',
-      extraSystemBlocks: [...memoryBlocks],
+      extraSystemBlocks: [...memoryBlocks, ...dualVoiceFormattingBlocks({ ...char, ...(shard || {}) }, settingsStore.system.ttsVoicingMode)],
       toolSystemBlock: (() => {
         if (!settingsStore.tools?.enableToolCalling) return '';
         const toolBlock = buildToolCapabilitiesPrompt(resolveEnabledTools());

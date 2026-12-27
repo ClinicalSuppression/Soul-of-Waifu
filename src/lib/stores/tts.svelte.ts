@@ -10,6 +10,8 @@ import { splitTtsChunks, livePhrases } from '../utils/tts-chunks';
 import { analyzeEnvelope } from '../sowlive/voice';
 import type { SpeakParams } from '../utils/tts-model-registry';
 import { dualVoiceForMode, isDualVoice, sanitizeVoiceMarkup, voiceForSpeechRequest, permitsBrowserFallback, prepareBoundedVoiceText } from '../utils/tts-dual-voice';
+import { planLiveDualVoice, reconcileLiveDualVoice, routeLiveVoice, LIVE_DUAL_VOICE_MAX_CHARS, type LiveVoiceRole, type LiveVoiceSegment } from '../utils/tts-live-dual-voice';
+type LiveQueueItem = { text:string; role?:LiveVoiceRole };
 export type TtsVoicingMode =
   | 'Voice Everything'
   | 'Voice Only Quotes'
@@ -283,7 +285,10 @@ class TtsStore {
   private liveClosed = true;
   private livePending = '';
   private liveRaw = '';
-  private liveSynthQueue: string[] = [];
+  private liveSynthQueue: LiveQueueItem[] = [];
+  private liveDual = false;
+  private liveDualEmitted: LiveVoiceSegment[] = [];
+  private liveDualHalted = false;
   private liveReadyQueue: string[] = [];
   private liveSynthBusy = false;
   private livePlayBusy = false;
@@ -791,8 +796,12 @@ class TtsStore {
     const engine = opts.speak?.engine || 'Nothing';
     if (engine === 'Nothing') return false;
     const mode = (opts.mode as TtsVoicingMode) || 'Voice Everything';
-    // A full message is necessary to distinguish roles across chunk boundaries.
-    if (isDualVoice(engine, opts.speak?.extra || {}, mode)) return false;
+    // Mixed voice streams classify cumulative text before enqueueing phrases.
+    const dual = isDualVoice(engine, opts.speak?.extra || {}, mode);
+    if (dual) {
+      try { routeLiveVoice(opts.speak?.voice || '',opts.speak?.extra || {},'dialogue'); }
+      catch { return false; }
+    }
     if (TTS_STREAM_QUOTE_MODES.has(String(mode)) || mode === 'Voice Outside Quotes' || mode.startsWith('Custom Regex')) return false;
     this.cancelLiveStream();
     this.stopAudio();
@@ -800,6 +809,9 @@ class TtsStore {
     this.liveEpoch++;
     this.liveMessageId = messageId;
     this.liveClosed = false;
+    this.liveDual = dual;
+    this.liveDualEmitted = [];
+    this.liveDualHalted = false;
     this.livePending = '';
     this.liveRaw = '';
     this.liveSynthQueue = [];
@@ -847,6 +859,11 @@ class TtsStore {
       raw = raw.replace(/\*\*(.+?)\*\*/g, '$1').replace(/\*[^*\n]*(?:\*|$)/g,' ');
     }
     raw = sanitizeVoiceMarkup(raw);
+    if (this.liveDual) {
+      this.liveRaw = raw;
+      this.flushLivePending(false);
+      return;
+    }
     if (!raw.trim()) return;
     const committed = this.liveRaw.length - this.livePending.length;
     const common = liveCommonPrefix(this.liveRaw, raw);
@@ -863,20 +880,45 @@ class TtsStore {
   }
 
   private flushLivePending(final: boolean): void {
+    if (this.liveDual) {
+      if (this.liveDualHalted) return;
+      const planned=planLiveDualVoice(this.liveRaw,final,livePhrases);
+      const next=reconcileLiveDualVoice(this.liveDualEmitted,planned);
+      if(next.conflict) { this.haltDualStream('revision'); return; }
+      for (const part of next.ready) {
+        if (!this.enqueueLiveSegment(part.text,part.role)) { this.haltDualStream('limit'); return; }
+        this.liveDualEmitted.push(part);
+      }
+      if(this.liveRaw.length>LIVE_DUAL_VOICE_MAX_CHARS) this.haltDualStream('limit');
+      return;
+    }
     if (!this.livePending) return;
     const { ready, tail } = livePhrases(this.livePending, final);
     this.livePending = tail;
     for (const piece of ready) this.enqueueLiveSegment(piece);
   }
 
-  private enqueueLiveSegment(segment: string): void {
-    if (!segment.trim()) return;
+  private enqueueLiveSegment(segment: string, role?: LiveVoiceRole): boolean {
+    if (!segment.trim()) return true;
     if (this.liveSynthQueue.length >= TTS_STREAM_MAX_CHUNKS) {
-      this.liveSynthQueue[this.liveSynthQueue.length - 1] += ' ' + segment;
-      return;
+      // Preserve legacy consolidation, but never merge different voices.
+      if (role !== undefined) return false;
+      this.liveSynthQueue[this.liveSynthQueue.length - 1].text += ' ' + segment;
+      return true;
     }
-    this.liveSynthQueue.push(segment);
+    this.liveSynthQueue.push({text:segment,role});
     void this.runLiveSynth();
+    return true;
+  }
+
+  private haltDualStream(reason:'revision'|'limit'|'provider'):void {
+    if(this.liveDualHalted) return;
+    this.liveDualHalted=true;
+    appLogger.warn('tts', 'Mixed voice stream halted: '+reason);
+    try {
+      const rt=i18n.pick(ttsRuntimeRu,ttsRuntimeEn);
+      sow_toast(rt.mixedStreamStopped(reason),rt.voiceTitle,'warning',6000);
+    } catch {}
   }
 
   private async runLiveSynth(): Promise<void> {
@@ -954,30 +996,39 @@ class TtsStore {
     }
   }
 
-  private async synthesizeLiveSegment(segment: string, index: number, epoch: number): Promise<string | null> {
+  private async synthesizeLiveSegment(segment: LiveQueueItem, index: number, epoch: number): Promise<string | null> {
     const opts = this.liveOpts;
     const charName = this.liveCharName;
     const messageId = this.liveMessageId;
     if (!opts || !messageId) return null;
     const engine = opts.speak?.engine || 'Nothing';
-    const voiceName = opts.speak?.voice || opts.voiceType || '(default)';
+    let voiceName = opts.speak?.voice || opts.voiceType || '(default)';
     try {
       const start = performance.now();
-      const res = await ttsSpeakChunk(segment, charName, messageId, index, {
+      if(this.liveDual && !segment.role) throw new Error('Mixed live segment has no voice role.');
+      const routed = this.liveDual && segment.role
+        ? routeLiveVoice(opts.speak?.voice || '',opts.speak?.extra || {},segment.role)
+        : { voice:voiceForSpeechRequest(engine, opts.speak?.voice, opts.voiceType, false),extra:dualVoiceForMode(opts.speak?.extra || {}, 'live') };
+      voiceName=routed.voice;
+      const res = await ttsSpeakChunk(segment.text, charName, messageId, index, {
         engine,
-        voice: voiceForSpeechRequest(engine, opts.speak?.voice, opts.voiceType, false),
+        voice: routed.voice,
         extra: {
-          ...dualVoiceForMode(opts.speak?.extra || {}, 'live'),
+          ...routed.extra,
           ...(this.pcmId ? { pcm_session:this.pcmId, ephemeral:opts.persist === false } : {}),
         },
       });
       if (epoch !== this.liveEpoch) return null;
-      if (!res?.success || (!this.pcmId && !res.audio_path)) return null;
-      appLogger.info('tts', `Live chunk ${index} ready in ${Math.round(performance.now() - start)} ms (engine ${engine}, voice ${voiceName}, ${segment.length} chars).`);
+      if (!res?.success || (!this.pcmId && !res.audio_path)) {
+        if(this.liveDual) { this.haltDualStream('provider'); this.liveSynthQueue=[]; }
+        return null;
+      }
+      appLogger.info('tts', `Live chunk ${index} ready in ${Math.round(performance.now() - start)} ms (engine ${engine}, voice ${voiceName}, ${segment.text.length} chars).`);
       return res.audio_path || this.pcmId;
     } catch (err) {
       if (epoch === this.liveEpoch) {
-        this.toastBackendError(String((err as Error)?.message || err));
+        if(this.liveDual) { this.haltDualStream('provider'); this.liveSynthQueue=[]; }
+        else this.toastBackendError(String((err as Error)?.message || err));
         if (opts.speak?.extra?.rvc_strict) this.cancelLiveStream();
         appLogger.warn('tts', `live chunk failed: ${String((err as Error)?.message || err)}`);
       }
@@ -1028,6 +1079,9 @@ class TtsStore {
     this.liveExpand = null;
     this.livePending = '';
     this.liveRaw = '';
+    this.liveDual = false;
+    this.liveDualEmitted = [];
+    this.liveDualHalted = false;
     this.liveSynthQueue = [];
     this.liveReadyQueue = [];
     this.preloaded = null;
@@ -1052,6 +1106,9 @@ class TtsStore {
     this.liveClosed = true;
     this.livePending = '';
     this.liveRaw = '';
+    this.liveDual = false;
+    this.liveDualEmitted = [];
+    this.liveDualHalted = false;
     this.liveSynthQueue = [];
     this.liveReadyQueue = [];
     this.preloaded = null;

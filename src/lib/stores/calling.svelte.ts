@@ -1,3 +1,4 @@
+import { dualVoiceFormattingBlocks } from '../utils/tts-live-dual-voice';
 import { InterruptionGate, SpeechEndpoint } from '../utils/speech-activity';
 import { invoke } from '@tauri-apps/api/core';
 import { charactersStore, type CharacterItem } from './characters.svelte';
@@ -1491,7 +1492,7 @@ export class CallingStore {
         pendingUserText: pendingText,
         lorebooks: userData?.lorebooks || {},
         directorNote: (chatStore as any).directorNote || '',
-        extraSystemBlocks: callMemoryBlocks,
+        extraSystemBlocks: [...callMemoryBlocks, ...dualVoiceFormattingBlocks({ ...char, ...(shard || {}) }, settingsStore.system.ttsVoicingMode)],
         contextSize: callContext.tokens,
         responseReserve: computeResponseReserve(
           callContext.tokens,
@@ -1514,7 +1515,7 @@ export class CallingStore {
     const charInfo = [char.personality, char.scenario].filter(Boolean).join('\n');
     const systemPrompt = charInfo ? `You are ${char.name}.\n${charInfo}` : `You are ${char.name}.`;
     return [
-      { role: 'system', content: systemPrompt },
+      { role: 'system', content: [systemPrompt,...dualVoiceFormattingBlocks(char,settingsStore.system.ttsVoicingMode)].join('\n\n') },
       ...history.map((turn): LlmMessage => ({
         role: turn.role === 'assistant' ? 'assistant' : 'user',
         content: turn.content,
