@@ -833,12 +833,12 @@ class CharactersStore {
       const shard = this.activeShard;
       const target = shard?.chats?.[chatId]?.chat_content?.[messageId];
       const matches = () => !!target && this.activeShard === shard &&
-        this.resolveShardName() === charName && shard?.current_chat === chatId &&
+        this.resolveShardName() === charName &&
         shard.chats[chatId]?.chat_content?.[messageId] === target &&
         target.current_variant_id === expectedVariant &&
         target.variants.find((v) => v.variant_id === expectedVariant)?.text === expectedText &&
         shardMessageAudioMatches(target, expectedAudio);
-      if (!matches()) return false;
+      if (!matches() || shard?.current_chat !== chatId) return false;
       if (!await setMessageAudioIfCurrent(charName, chatId, messageId, expectedVariant, expectedText, expectedAudio, audioPath)) return false;
       if (!matches() || !target) return false;
       clearShardMessageAudio(target);

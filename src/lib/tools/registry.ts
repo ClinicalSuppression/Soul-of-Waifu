@@ -959,7 +959,16 @@ export function parseToolCalls(text: string): ParsedToolCall[] {
   const xmlRe = /<tool_call\s*>/gi;
   let xmlMatch: RegExpExecArray | null;
   let incompleteXml = false;
+  const protectedSpans = completeToolMarkupSpans(text);
+  let protectedIndex = 0;
   while ((xmlMatch = xmlRe.exec(text)) !== null) {
+    while (protectedIndex < protectedSpans.length && protectedSpans[protectedIndex].end <= xmlMatch.index) protectedIndex++;
+    const protectedSpan = protectedSpans[protectedIndex];
+    if (protectedSpan && protectedSpan.start <= xmlMatch.index &&
+      (protectedSpan.kind !== 'xml' || protectedSpan.start !== xmlMatch.index)) {
+      xmlRe.lastIndex = protectedSpan.end;
+      continue;
+    }
     const close=findHiddenXmlClose(text,xmlRe.lastIndex,'tool_call');
     if(!close){
       // Final input with an unclosed JSON string or XML boundary is still a
@@ -988,30 +997,24 @@ export function parseToolCalls(text: string): ParsedToolCall[] {
   }
 
 
-  const codeBlockRe = /```(?:tool_call|json)?\s*([\s\S]*?)\s*```/gi;
-  let cbMatch: RegExpExecArray | null;
-  while ((cbMatch = codeBlockRe.exec(text)) !== null) {
-    const raw = cbMatch[1].trim();
-    if (!raw.startsWith('{') || !raw.endsWith('}')) continue;
-    try {
-      const obj = JSON.parse(raw);
-      const name = obj.name || obj.tool || obj.tool_name || obj.function?.name;
-      if (typeof name === 'string' && (ownSpec(name) || externalTools.some((t) => t.name === name))) {
-        const args = obj.arguments || obj.args || obj.parameters || obj.function?.arguments || {};
-        const parsedArgs = typeof args === 'string' ? JSON.parse(args) : args;
-        out.push({
-          name,
-          args: parsedArgs && typeof parsedArgs === 'object' && !Array.isArray(parsedArgs) ? parsedArgs : {},
-          hasArgs: true,
-        });
-      }
-    } catch {}
+  // Only complete top-level fenced calls are eligible. Their JSON was
+  // parsed while identifying the span, including any literal delimiters.
+  for (const span of protectedSpans) {
+    if (span.kind === 'fenced' && span.call && span.end <= text.length) out.push(span.call);
   }
 
 
   TOOL_TAG_HEAD_RE.lastIndex = 0;
+  protectedIndex = 0;
   let m: RegExpExecArray | null;
   while ((m = TOOL_TAG_HEAD_RE.exec(text)) !== null) {
+    while (protectedIndex < protectedSpans.length && protectedSpans[protectedIndex].end <= m.index) protectedIndex++;
+    const protectedSpan = protectedSpans[protectedIndex];
+    if (protectedSpan && protectedSpan.start <= m.index &&
+      (protectedSpan.kind !== 'bracket' || protectedSpan.start !== m.index)) {
+      TOOL_TAG_HEAD_RE.lastIndex = protectedSpan.end;
+      continue;
+    }
     const name = m[1];
     const afterName = m.index + m[0].length;
     let i = afterName;
@@ -1061,10 +1064,206 @@ export function parseToolCalls(text: string): ParsedToolCall[] {
 }
 
 
+type ToolMarkupSpan = {
+  start: number;
+  end: number;
+  kind: 'xml' | 'fenced' | 'bracket' | 'code' | 'discard-fence';
+  call?: ParsedToolCall;
+};
+
+function fenceStartsLine(text: string, start: number): boolean {
+  const lineStart = start === 0 ? 0 : text.lastIndexOf('\n', start - 1) + 1;
+  return /^[ \t]{0,3}$/.test(text.slice(lineStart, start));
+}
+
+/** An ordinary Markdown block owns its closing fence as well as its body. */
+function ordinaryFenceEnd(text: string, start: number, opening: string): number | null {
+  const lineLeading = fenceStartsLine(text, start);
+  const firstNewline = text.indexOf('\n', start + opening.length);
+  if (firstNewline < 0) return null;
+  const delimiter = opening[0] + '{' + opening.length + ',}';
+  const trailing = lineLeading ? '[ \\t]*\\r?$' : '(?=[ \\t\\r\\n]|$)';
+  const closing = new RegExp('^[ \\t]{0,3}' + delimiter + trailing, 'gm');
+  closing.lastIndex = firstNewline + 1;
+  return closing.exec(text) ? closing.lastIndex : null;
+}
+
+/** Inline code closes only on the same-sized backtick run in its paragraph. */
+function inlineBacktickEnd(text: string, start: number, length: number): number | null {
+  // A blank line or a new fenced-block line ends this inline context.
+  const delimiters = /`+|\r?\n[ \t]*\r?\n|\r?\n[ \t]{0,3}(?:`{3,}|~{3,})/g;
+  delimiters.lastIndex = start + length;
+  let m: RegExpExecArray | null;
+  while ((m = delimiters.exec(text)) !== null) {
+    if (m[0][0] === '\x60') {
+      if (m[0].length === length) return delimiters.lastIndex;
+      continue;
+    }
+    // Blank lines and actual fence openers terminate inline code. A
+    // backtick-bearing info string is not a Markdown fence opener.
+    const run = m[0].match(/`{3,}$/)?.[0];
+    if (!run) return null;
+    const lineEnd = text.indexOf('\n', delimiters.lastIndex);
+    const info = text.slice(delimiters.lastIndex, lineEnd < 0 ? text.length : lineEnd);
+    if (!info.includes('\x60')) return null;
+    if (run.length === length) return delimiters.lastIndex;
+  }
+  return null;
+}
+
+/** Complete top-level tool markup and ordinary code own nested delimiters. */
+function completeToolMarkupSpans(text: string): ToolMarkupSpan[] {
+  const spans: ToolMarkupSpan[] = [];
+  // Walk the formats in source order. A real XML opener owns its entire
+  // block (or the malformed tail); never search that content for other calls.
+  const markers = /<tool_call\s*>|\[TOOL:\s*[A-Za-z0-9_.-]+\s*|`+|~{3,}/gi;
+  const fenceHead = /```(?:tool_call|json)?\s*/iy;
+  const explicitToolHead = /```tool_call(?=[\s{]|$)/iy;
+  let m: RegExpExecArray | null;
+  while ((m = markers.exec(text)) !== null) {
+    if (m[0][0] === '<') {
+      const close = findHiddenXmlClose(text, markers.lastIndex, 'tool_call');
+      if (!close) break;
+      spans.push({start: m.index, end: close.end, kind: 'xml'});
+      markers.lastIndex = close.end;
+      continue;
+    }
+    if (m[0][0] === '\x60' || m[0][0] === '~') {
+      const backticks = m[0][0] === '\x60';
+      if (!backticks && !fenceStartsLine(text, m.index)) continue;
+      if (backticks) {
+        let escaped = false;
+        for (let i = m.index - 1; i >= 0 && text[i] === '\\'; i--) escaped = !escaped;
+        if (escaped) {
+          // An escaped first tick is ordinary text; a remaining run can
+          // still open its own inline span.
+          markers.lastIndex = m.index + 1;
+          continue;
+        }
+        if (m[0].length < 3) {
+          const end = inlineBacktickEnd(text, m.index, m[0].length);
+          if (end !== null) {
+            spans.push({start: m.index, end, kind: 'code'});
+            markers.lastIndex = end;
+          }
+          continue;
+        }
+      }
+      if (m[0] === '```') {
+        fenceHead.lastIndex = m.index;
+        // A tool fence closes after its balanced JSON object, never inside
+        // a string and never at the opening delimiter of another block.
+        const balanced = fenceHead.exec(text) && extractBalancedObject(text, fenceHead.lastIndex);
+        if (balanced) {
+          let end = balanced.end + 1;
+          while (end < text.length && /\s/.test(text[end])) end++;
+          const close = end;
+          while (text[end] === '\x60') end++;
+          const boundary = end === text.length || /\s/.test(text[end]) || text.startsWith('[TOOL:', end) || text.startsWith('<tool_call', end);
+          const firstNewline = text.indexOf('\n', m.index + 3);
+          const markdownBlock = fenceStartsLine(text, m.index) && firstNewline >= 0 && firstNewline < close;
+          const closingLineEnd = text.indexOf('\n', end);
+          const closesMarkdown = !markdownBlock || (fenceStartsLine(text, close) &&
+            /^[ \t\r]*$/.test(text.slice(end, closingLineEnd < 0 ? text.length : closingLineEnd)));
+          // The opening delimiter (and optional language) needs its own
+          // header line. A newline inside literal inline JSON is not enough.
+          // Preserve supported inline-positioned fences with a real header.
+          if (firstNewline >= 0 && firstNewline < fenceHead.lastIndex && end - close >= 3 && boundary && closesMarkdown) {
+            try {
+              const obj = JSON.parse(balanced.raw);
+              const name = obj.name || obj.tool || obj.tool_name || obj.function?.name;
+              if (typeof name === 'string' && (ownSpec(name) || externalTools.some((t) => t.name === name))) {
+                const args = obj.arguments || obj.args || obj.parameters || obj.function?.arguments || {};
+                const parsedArgs = typeof args === 'string' ? JSON.parse(args) : args;
+                spans.push({start: m.index, end, kind: 'fenced', call: {
+                  name,
+                  args: parsedArgs && typeof parsedArgs === 'object' && !Array.isArray(parsedArgs) ? parsedArgs : {},
+                  hasArgs: true,
+                }});
+                markers.lastIndex = end;
+                continue;
+              }
+            } catch {}
+          }
+        }
+      }
+      const afterOpen = m.index + m[0].length;
+      const firstNewline = text.indexOf('\n', afterOpen);
+      const info = text.slice(afterOpen, firstNewline < 0 ? text.length : firstNewline);
+      // Backticks in a Markdown info string make the opener an inline
+      // delimiter instead, even when that delimiter is at line start.
+      const markdownFence = fenceStartsLine(text, m.index) && (!backticks || !info.includes('\x60'));
+      explicitToolHead.lastIndex = m.index;
+      const explicitTool = m[0] === '```' && explicitToolHead.test(text);
+      const inlineEnd = backticks ? inlineBacktickEnd(text, m.index, m[0].length) : null;
+      const blockEnd = ordinaryFenceEnd(text, m.index, m[0]);
+      let end: number | null;
+      let kind: ToolMarkupSpan['kind'] = 'code';
+      if (markdownFence) {
+        // A real unfinished Markdown fence owns the remaining code.
+        end = blockEnd ?? text.length;
+        if (explicitTool) kind = 'discard-fence';
+      } else if (inlineEnd !== null && (firstNewline < 0 || inlineEnd <= firstNewline)) {
+        end = inlineEnd;
+      } else if (firstNewline >= 0 && /^[ \t]*[A-Za-z0-9_+.-]*[ \t\r]*$/.test(info) && blockEnd !== null) {
+        // Preserve legacy inline language fences with genuine line closers.
+        end = blockEnd;
+        if (explicitTool) kind = 'discard-fence';
+      } else if (explicitTool && firstNewline >= 0 && /^tool_call[ \t\r]*$/i.test(info)) {
+        // An explicit unfinished tool fence must not admit nested calls.
+        end = blockEnd ?? text.length;
+        kind = 'discard-fence';
+      } else {
+        end = inlineEnd;
+      }
+      if (end !== null) {
+        spans.push({start: m.index, end, kind});
+        markers.lastIndex = end;
+      }
+      continue;
+    }
+    if (!m[0].startsWith('[TOOL:') || text[markers.lastIndex] !== '{') continue;
+    const balanced = extractBalancedObject(text, markers.lastIndex);
+    if (!balanced) continue;
+    try {
+      const args: unknown = JSON.parse(balanced.raw);
+      if (!args || typeof args !== 'object' || Array.isArray(args)) continue;
+      let end = balanced.end + 1;
+      while (end < text.length && /\s/.test(text[end])) end++;
+      if (text[end] === ']') end++;
+      else end = balanced.end + 1;
+      spans.push({start: m.index, end, kind: 'bracket'});
+      markers.lastIndex = end;
+    } catch {}
+  }
+  return spans;
+}
+
 export function stripToolCalls(text: string): string {
   if (!text) return text;
-  let clean = stripToolXmlBlocks(text)
-    .replace(/```(?:tool_call)\s*[\s\S]*?```/gi, '');
+  // Remove complete tool JSON before inspecting XML-shaped literals in it.
+  // Keep ordinary code verbatim and do not run any tool stripper inside it.
+  let cursor = 0;
+  let visible = '';
+  let output = '';
+  for (const span of completeToolMarkupSpans(text)) {
+    visible += text.slice(cursor, span.start);
+    if (span.kind === 'code') {
+      output += stripUnprotectedToolMarkup(visible) + text.slice(span.start, span.end);
+      visible = '';
+    } else if (span.kind === 'xml') {
+      visible += text.slice(span.start, span.end);
+    } else {
+      visible += ' ';
+    }
+    cursor = span.end;
+  }
+  visible += text.slice(cursor);
+  return (output + stripUnprotectedToolMarkup(visible)).trim();
+}
+
+function stripUnprotectedToolMarkup(text: string): string {
+  const clean = stripToolXmlBlocks(text);
 
   let out = '';
   let i = 0;
@@ -1105,7 +1304,7 @@ export function stripToolCalls(text: string): string {
     out += ' ';
     i = head + headMatch[0].length;
   }
-  return out.replace(/[ \t]+\n/g, '\n').replace(/[ \t]{2,}/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
+  return out.replace(/[ \t]+\n/g, '\n').replace(/[ \t]{2,}/g, ' ').replace(/\n{3,}/g, '\n\n');
 }
 
 

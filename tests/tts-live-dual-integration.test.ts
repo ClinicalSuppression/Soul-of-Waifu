@@ -211,10 +211,10 @@ test('late finalization and round starts are rejected for a replacement with the
 });
 test('tool fallback stripping and named XML tool parsing share the structural boundary',()=>{
  const registry=fs.readFileSync(new URL('../src/lib/tools/registry.ts',import.meta.url),'utf8');
- const a=registry.indexOf('export function parseToolCalls('),b=registry.indexOf('export function stripToolCalls(',a);
+ const a=registry.indexOf('function extractBalancedObject('),b=registry.indexOf('export function stripToolCalls(',a);
  assert.ok(a>=0&&b>a);
- const js=ts.transpileModule(registry.slice(a,b).replace('export function','function'),{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.None}}).outputText;
- const parse=new Function('findHiddenXmlClose','TOOL_TAG_HEAD_RE',js+'\nreturn parseToolCalls')(stream.findHiddenXmlClose,/\[TOOL:\s*([A-Za-z0-9_.-]+)\s*/g);
+ const js=ts.transpileModule(registry.slice(a,b).replaceAll('export function','function').replace('export interface','interface'),{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.None}}).outputText;
+ const parse=new Function('findHiddenXmlClose','ownSpec','externalTools',js+'\nreturn parseToolCalls')(stream.findHiddenXmlClose,()=>true,[]);
  const args={value:'escaped " literal </tool_call> SECRET_MARKER.'};
  const raw='<tool_call>'+JSON.stringify({name:'lookup',arguments:args})+'</tool_call> Visible.';
  assert.deepEqual(parse(raw),[{name:'lookup',args,hasArgs:true}]);
@@ -236,9 +236,9 @@ test('JSON-string closing tags never reach mixed provider requests',async()=>{
 
 test('malformed final XML tool input returns a parse error without leaking hidden tail',()=>{
  const registry=fs.readFileSync(new URL('../src/lib/tools/registry.ts',import.meta.url),'utf8');
- const a=registry.indexOf('export function parseToolCalls('),b=registry.indexOf('export function stripToolCalls(',a);
- const js=ts.transpileModule(registry.slice(a,b).replace('export function','function'),{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.None}}).outputText;
- const parse=new Function('findHiddenXmlClose','TOOL_TAG_HEAD_RE',js+'\nreturn parseToolCalls')(stream.findHiddenXmlClose,/\[TOOL:\s*([A-Za-z0-9_.-]+)\s*/g);
+ const a=registry.indexOf('function extractBalancedObject('),b=registry.indexOf('export function stripToolCalls(',a);
+ const js=ts.transpileModule(registry.slice(a,b).replaceAll('export function','function').replace('export interface','interface'),{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.None}}).outputText;
+ const parse=new Function('findHiddenXmlClose','ownSpec','externalTools',js+'\nreturn parseToolCalls')(stream.findHiddenXmlClose,()=>true,[]);
  const malformed='<tool_call>{"name":"lookup","arguments":{"value":"oops}}</tool_call>';
  const result=parse(malformed);
  assert.equal(result.length,1);assert.match(result[0].parseError,/^XML_BAD_JSON/);
@@ -262,9 +262,9 @@ test('stale chat result and stale catch still cancel their specific captured own
 
 test('voice caller sends malformed XML-only tool errors back through successive tool rounds',async()=>{
  const registry=fs.readFileSync(new URL('../src/lib/tools/registry.ts',import.meta.url),'utf8');
- const a=registry.indexOf('export function parseToolCalls('),b=registry.indexOf('export function stripToolCalls(',a);
- const parserJs=ts.transpileModule(registry.slice(a,b).replace('export function','function'),{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.None}}).outputText;
- const parse=new Function('findHiddenXmlClose','TOOL_TAG_HEAD_RE',parserJs+'\nreturn parseToolCalls')(stream.findHiddenXmlClose,/\[TOOL:\s*([A-Za-z0-9_.-]+)\s*/g);
+ const a=registry.indexOf('function extractBalancedObject('),b=registry.indexOf('export function stripToolCalls(',a);
+ const parserJs=ts.transpileModule(registry.slice(a,b).replaceAll('export function','function').replace('export interface','interface'),{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.None}}).outputText;
+ const parse=new Function('findHiddenXmlClose','ownSpec','externalTools',parserJs+'\nreturn parseToolCalls')(stream.findHiddenXmlClose,()=>true,[]);
  const calling=fs.readFileSync(new URL('../src/lib/stores/calling.svelte.ts',import.meta.url),'utf8');
  const start=calling.indexOf('      let finalSpeech = speech || full;');
  const end=calling.indexOf('        finalSpeech = stripToolCalls(finalSpeech);',start)+'        finalSpeech = stripToolCalls(finalSpeech);'.length;
@@ -302,9 +302,9 @@ test('cancelled XML voice tool rounds cannot dispatch further tools or follow-up
 
 test('a malformed XML tail preserves valid preceding bracket and fenced calls',()=>{
  const registry=fs.readFileSync(new URL('../src/lib/tools/registry.ts',import.meta.url),'utf8');
- const a=registry.indexOf('export function parseToolCalls('),b=registry.indexOf('export function stripToolCalls(',a);
- const js=ts.transpileModule(registry.slice(a,b).replace('export function','function'),{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.None}}).outputText;
- const parse=new Function('findHiddenXmlClose','TOOL_TAG_HEAD_RE','ownSpec','externalTools',js+'\nreturn parseToolCalls')(stream.findHiddenXmlClose,/\[TOOL:\s*([A-Za-z0-9_.-]+)\s*/g,(n:string)=>n==='check',[]);
+ const a=registry.indexOf('function extractBalancedObject('),b=registry.indexOf('export function stripToolCalls(',a);
+ const js=ts.transpileModule(registry.slice(a,b).replaceAll('export function','function').replace('export interface','interface'),{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.None}}).outputText;
+ const parse=new Function('findHiddenXmlClose','ownSpec','externalTools',js+'\nreturn parseToolCalls')(stream.findHiddenXmlClose,(n:string)=>n==='check',[]);
  const fenced='\x60\x60\x60tool_call\n{"name":"check","arguments":{}}\n\x60\x60\x60';
  const calls=parse('[TOOL:get_system_info] '+fenced+' <tool_call>{"name":"hidden","arguments":{"value":"[TOOL:secret] '+fenced);
  assert.deepEqual(calls.filter((c:any)=>!c.parseError).map((c:any)=>c.name),['check','get_system_info']);
@@ -314,9 +314,9 @@ test('a malformed XML tail preserves valid preceding bracket and fenced calls',(
 
 test('text fallback adapters omit incomplete XML diagnostics from tool requests',()=>{
  const registry=fs.readFileSync(new URL('../src/lib/tools/registry.ts',import.meta.url),'utf8');
- const a=registry.indexOf('export function parseToolCalls('),b=registry.indexOf('export function stripToolCalls(',a);
- const js=ts.transpileModule(registry.slice(a,b).replace('export function','function'),{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.None}}).outputText;
- const parse=new Function('findHiddenXmlClose','TOOL_TAG_HEAD_RE',js+'\nreturn parseToolCalls')(stream.findHiddenXmlClose,/\[TOOL:\s*([A-Za-z0-9_.-]+)\s*/g);
+ const a=registry.indexOf('function extractBalancedObject('),b=registry.indexOf('export function stripToolCalls(',a);
+ const js=ts.transpileModule(registry.slice(a,b).replaceAll('export function','function').replace('export interface','interface'),{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.None}}).outputText;
+ const parse=new Function('findHiddenXmlClose','ownSpec','externalTools',js+'\nreturn parseToolCalls')(stream.findHiddenXmlClose,()=>true,[]);
  const chat=fs.readFileSync(new URL('../src/lib/api/chat-client.ts',import.meta.url),'utf8');
  for(const raw of ['rawCombined','state.speech']){
   const start=chat.indexOf('      const textCalls = parseToolCalls('+raw+');');
@@ -466,4 +466,251 @@ for(const raw of ['rawCombined','state.speech']) test(raw+' text adapter preserv
   assert.deepEqual(run(parse,strip,{speech:valid},valid,[]),{toolCalls:[expectedCall],text:'Visible.'},raw+' valid bracket');
   const mixed='Visible. [TOOL:get_system_info {bad}] [TOOL:get_system_info {"scope":"system"}] '+incomplete;
   assert.deepEqual(run(parse,strip,{speech:mixed},mixed,[]),{toolCalls:[expectedCall],text:'Visible.'},raw+' mixed prefix');
+});
+
+test('tool loop never resurrects stripped tool markup but retains ordinary callback fallback',async()=>{
+ const chat=fs.readFileSync(new URL('../src/lib/api/chat-client.ts',import.meta.url),'utf8');
+ const a=chat.indexOf('export async function runToolLoop('),b=chat.indexOf('function toolNeedsApproval(',a);
+ const js=ts.transpileModule(chat.slice(a,b).replace('export async function','async function'),{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.None}}).outputText;
+ for(const kind of ['openai','anthropic-sse'])for(const sanitized of [true,false]){
+  const raw=sanitized?'[TOOL:get_system_info {bad}] <tool_call>{"name":"unfinished':'Ordinary callback fallback.';
+  let requests=0,executions=0;
+  const fetch=async(_e:unknown,_h:unknown,_p:unknown,cb:any)=>{requests++;cb.onText(raw,raw);return{text:'',thought:'',strippedToolMarkup:sanitized,toolCalls:[]}};
+  const deps={resolveActiveProvider:()=>({kind,method:'Local LLM',headers:{},model:'mock'}),safeEnabledToolIds:()=>['check'],MAX_TOOL_LOOP_ITERATIONS:2,hasImagePart:()=>false,estimatePromptTokens:()=>1,clampGenerationTokens:()=>100,toOpenAIFunctionsWithExternal:()=>[],requestSampling:(x:unknown)=>x,toAnthropicPayload:()=>({}),toAnthropicToolsWithExternal:()=>[],fetchOpenAiSse:fetch,fetchAnthropicSse:fetch,looksLikeContextOverflow:()=>false};
+  const run=new Function(...Object.keys(deps),js+'\nreturn runToolLoop')(...Object.values(deps));
+  const visible:string[]=[];
+  const result=run([],{}, {onText:(_delta:string,full:string)=>visible.push(full)},{enabledTools:['check'],maxIterations:2,execute:async()=>{executions++;return {ok:true}}});
+  if(sanitized){await assert.rejects(result,/Empty response/,kind);assert.equal(visible.at(-1),'',kind+' must clear rejected markup before reporting failure')}
+  else assert.equal((await result).text,raw,kind);
+  assert.equal(requests,1);assert.equal(executions,0);
+ }
+});
+
+test('literal XML opening tags inside valid bracket and fenced JSON remain part of tool arguments',()=>{
+ const registry=fs.readFileSync(new URL('../src/lib/tools/registry.ts',import.meta.url),'utf8');
+ const a=registry.indexOf('function extractBalancedObject('),b=registry.indexOf('export function voiceCallableTools(',a);
+ const js=ts.transpileModule(registry.slice(a,b).replaceAll('export function','function').replace('export interface','interface'),{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.None}}).outputText;
+ const {parse,strip}=new Function('findHiddenXmlClose','stripToolXmlBlocks','ownSpec','externalTools',js+'\nreturn {parse:parseToolCalls,strip:stripToolCalls}')(stream.findHiddenXmlClose,stream.stripToolXmlBlocks,(name:string)=>name==='get_system_info',[]);
+ const args={value:'a quoted "literal <tool_call> marker'};
+ const bracket='[TOOL:get_system_info '+JSON.stringify(args)+']';
+ const body=JSON.stringify({name:'get_system_info',arguments:args});
+ const fenced='\x60\x60\x60tool_call\n'+body+'\n\x60\x60\x60';
+ const jsonFence='\x60\x60\x60json\n'+body+'\n\x60\x60\x60';
+ for(const valid of [bracket,fenced,jsonFence]){
+  const input='Before. '+valid+' After.';
+  assert.deepEqual(parse(input),[{name:'get_system_info',args,hasArgs:true}],valid);
+  assert.equal(strip(input),'Before. After.',valid);
+  const malformed=input+' <tool_call>{"name":"unfinished [TOOL:secret]';
+  const calls=parse(malformed);
+  assert.deepEqual(calls.filter((c:any)=>!c.parseError),[{name:'get_system_info',args,hasArgs:true}]);
+  assert.equal(calls.filter((c:any)=>c.incompleteXml).length,1);
+  assert.equal(strip(malformed),'Before. After.');
+ }
+});
+
+test('accepted recording survives a selected-chat switch within the same shard write queue',async()=>{
+ const source=fs.readFileSync(new URL('../src/lib/stores/characters.svelte.ts',import.meta.url),'utf8');
+ const helperStart=source.indexOf('function clearShardMessageAudio('),helperEnd=source.indexOf('const SHARDS_MIRROR_KEY',helperStart);
+ const a=source.indexOf('  async attachLiveMessageAudioIfCurrent('),b=source.indexOf('  async reloadActiveShard(',a);
+ const q=source.indexOf('  private enqueueWrite<'),qe=source.indexOf('  activeCharacter =',q);
+ const wrapper=source.slice(helperStart,helperEnd)+source.slice(q,qe).trim().replace(/^private /,'function ')+source.slice(a,b).trim().replace(/^async /,'async function ');
+ const js=ts.transpileModule(wrapper,{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.None}}).outputText;
+ let release!:(result:boolean)=>void,entered!:()=>void;
+ const started=new Promise<void>(r=>{entered=r});
+ const pending=new Promise<boolean>(r=>{release=r});
+ const bindings={setMessageAudioIfCurrent:async()=>{entered();return pending}};
+ const real=new Function(...Object.keys(bindings),js+'\nreturn {enqueueWrite,attachLiveMessageAudioIfCurrent}')(...Object.values(bindings));
+ const oldMessage={message_id:'m',current_variant_id:'default',variants:[{variant_id:'default',text:'old'}]} as any;
+ const otherMessage={message_id:'m',current_variant_id:'default',variants:[{variant_id:'default',text:'other'}]} as any;
+ const shard={character_name:'Test',current_chat:'chat1',chats:{chat1:{chat_content:{m:oldMessage}},chat2:{chat_content:{m:otherMessage}}}};
+ const ctx={activeShard:shard,resolveShardName:()=> 'Test',writeQueue:Promise.resolve(),enqueueWrite:real.enqueueWrite};
+ const attachment=real.attachLiveMessageAudioIfCurrent.call(ctx,'Test','chat1','m','default','old',[],'old.wav');
+ await started;
+ shard.current_chat='chat2';
+ let saved:any;
+ const save=ctx.enqueueWrite(async()=>{saved=oldMessage.tts_audio});
+ release(true);
+ assert.equal(await attachment,true);await save;
+ assert.deepEqual(saved,['old.wav']);
+ assert.equal(otherMessage.tts_audio,undefined);
+});
+
+test('both SSE adapters mark only output that was actually stripped',()=>{
+ const registry=fs.readFileSync(new URL('../src/lib/tools/registry.ts',import.meta.url),'utf8');
+ const a=registry.indexOf('function extractBalancedObject('),b=registry.indexOf('export function voiceCallableTools(',a);
+ const js=ts.transpileModule(registry.slice(a,b).replaceAll('export function','function').replace('export interface','interface'),{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.None}}).outputText;
+ const {parse,strip}=new Function('findHiddenXmlClose','stripToolXmlBlocks','ownSpec','externalTools',js+'\nreturn {parse:parseToolCalls,strip:stripToolCalls}')(stream.findHiddenXmlClose,stream.stripToolXmlBlocks,()=>true,[]);
+ const chat=fs.readFileSync(new URL('../src/lib/api/chat-client.ts',import.meta.url),'utf8');
+ for(const provider of ['fetchOpenAiSse','fetchAnthropicSse']){
+  const start=chat.indexOf('    const beforeToolStrip = state.speech;',chat.indexOf('export async function '+provider+'('));
+  const end=chat.indexOf('\n    };',chat.indexOf('    return {',start))+'\n    };'.length;
+  assert.ok(start>=0&&end>start);
+  const code=chat.slice(start,end);
+  const run=new Function('state','parseToolCalls','stripToolCalls','toolCollector','toolSlots',code);
+  const result=run({speech:'<tool_call>{"name":"unfinished',thought:''},parse,strip,{finish:()=>[]},[]);
+  assert.deepEqual(result,{text:'',thought:'',strippedToolMarkup:true},provider);
+  assert.deepEqual(run({speech:'Ordinary reply.',thought:''},parse,strip,{finish:()=>[]},[]),{text:'Ordinary reply.',thought:''},provider);
+ }
+});
+
+for(const wrapper of ['tool_call fence','json fence','XML','bracket']) test(wrapper+' keeps nested call delimiters literal for shared voice parser and both text adapters',()=>{
+ const registry=fs.readFileSync(new URL('../src/lib/tools/registry.ts',import.meta.url),'utf8');
+ const a=registry.indexOf('function extractBalancedObject('),b=registry.indexOf('export function voiceCallableTools(',a);
+ const js=ts.transpileModule(registry.slice(a,b).replaceAll('export function','function').replace('export interface','interface'),{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.None}}).outputText;
+ const {parse,strip}=new Function('findHiddenXmlClose','stripToolXmlBlocks','ownSpec','externalTools',js+'\nreturn {parse:parseToolCalls,strip:stripToolCalls}')(stream.findHiddenXmlClose,stream.stripToolXmlBlocks,(name:string)=>['web_search','get_system_info'].includes(name),[]);
+ const args={query:'literal <tool_call> [TOOL:get_system_info]'};
+ const body=JSON.stringify({name:'web_search',arguments:args});
+ const ticks='\x60\x60\x60';
+ const outer=wrapper==='XML'?'<tool_call>'+body+'</tool_call>':wrapper==='bracket'?'[TOOL:web_search '+JSON.stringify(args)+']':ticks+(wrapper==='json fence'?'json':'tool_call')+'\n'+body+'\n'+ticks;
+ const expected={name:'web_search',args,hasArgs:true};
+ const adjacent={name:'get_system_info',args:{},hasArgs:false};
+ const chat=fs.readFileSync(new URL('../src/lib/api/chat-client.ts',import.meta.url),'utf8');
+ const providers=['fetchOpenAiSse','fetchAnthropicSse'];
+ for(const withAdjacent of [false,true]){
+  const input='Before. '+outer+(withAdjacent?' [TOOL:get_system_info]':'')+' After.';
+  const calls=withAdjacent?[expected,adjacent]:[expected];
+  const results:any={shared:parse(input),stripped:strip(input)};
+  const wanted:any={shared:calls,stripped:'Before. After.'};
+  for(const provider of providers){
+   const start=chat.indexOf('    const beforeToolStrip = state.speech;',chat.indexOf('export async function '+provider+'('));
+   const end=chat.indexOf('\n    };',chat.indexOf('    return {',start))+'\n    };'.length;
+   const run=new Function('state','parseToolCalls','stripToolCalls','toolCollector','toolSlots',chat.slice(start,end));
+   results[provider]=run({speech:input,thought:''},parse,strip,{finish:()=>[]},[]);
+   wanted[provider]={text:'Before. After.',thought:'',strippedToolMarkup:true,toolCalls:calls.map((c,i)=>({id:'call_'+i,name:c.name,args_json:JSON.stringify(c.args),args:c.args}))};
+  }
+  assert.deepEqual(results,wanted,'shared parser and both adapters must not dispatch a literal');
+ }
+});
+
+test('a literal closing fence inside tool JSON cannot hide the containing call or consume an adjacent real fence',()=>{
+ const registry=fs.readFileSync(new URL('../src/lib/tools/registry.ts',import.meta.url),'utf8');
+ const a=registry.indexOf('function extractBalancedObject('),b=registry.indexOf('export function voiceCallableTools(',a);
+ const js=ts.transpileModule(registry.slice(a,b).replaceAll('export function','function').replace('export interface','interface'),{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.None}}).outputText;
+ const {parse,strip}=new Function('findHiddenXmlClose','stripToolXmlBlocks','ownSpec','externalTools',js+'\nreturn {parse:parseToolCalls,strip:stripToolCalls}')(stream.findHiddenXmlClose,stream.stripToolXmlBlocks,()=>true,[]);
+ const ticks='\x60\x60\x60';
+ const args={query:'literal '+ticks+'json [TOOL:get_system_info] <tool_call> '+ticks+' end'};
+ const body=JSON.stringify({name:'web_search',arguments:args});
+ const first=ticks+'tool_call\n'+body+'\n'+ticks;
+ const second=ticks+'tool_call\n{"name":"get_system_info","arguments":{}}\n'+ticks;
+ const input='Before. '+first+' '+second+' After.';
+ assert.deepEqual(parse(input),[{name:'web_search',args,hasArgs:true},{name:'get_system_info',args:{},hasArgs:true}]);
+ assert.equal(strip(input),'Before. After.');
+});
+
+test('ordinary fenced Markdown protects delimiter examples without dispatching them',()=>{
+ const registry=fs.readFileSync(new URL('../src/lib/tools/registry.ts',import.meta.url),'utf8');
+ const a=registry.indexOf('function extractBalancedObject('),b=registry.indexOf('export function voiceCallableTools(',a);
+ const js=ts.transpileModule(registry.slice(a,b).replaceAll('export function','function').replace('export interface','interface'),{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.None}}).outputText;
+ const {parse,strip}=new Function('findHiddenXmlClose','stripToolXmlBlocks','ownSpec','externalTools',js+'\nreturn {parse:parseToolCalls,strip:stripToolCalls}')(stream.findHiddenXmlClose,stream.stripToolXmlBlocks,(n:string)=>['get_system_info','web_search'].includes(n),[]);
+ const chat=fs.readFileSync(new URL('../src/lib/api/chat-client.ts',import.meta.url),'utf8');
+ const adapters=['fetchOpenAiSse','fetchAnthropicSse'].map(provider=>{
+  const start=chat.indexOf('    const beforeToolStrip = state.speech;',chat.indexOf('export async function '+provider+'('));
+  const end=chat.indexOf('\n    };',chat.indexOf('    return {',start))+'\n    };'.length;
+  return new Function('state','parseToolCalls','stripToolCalls','toolCollector','toolSlots',chat.slice(start,end));
+ });
+ const f='\x60\x60\x60', four=f+'\x60', tilde='~~~';
+ const literal='[TOOL:get_system_info] <tool_call>{"name":"get_system_info"}</tool_call>';
+ const json='{"name":"get_system_info"}';
+ const ordinary=(lang:string,body:string,delim=f)=>delim+lang+'\n'+body+'\n'+delim;
+ const cases=[
+  ['reported closing/opening crossover',ordinary('text','Example A')+'\n'+json+'\n'+ordinary('text','Example B')],
+  ['mixed programming languages',ordinary('python','print("A")')+'\n'+json+'\n'+ordinary('javascript','console.log("B")')],
+  ['plain ordinary fence crossover',ordinary('','Example A')+'\n'+json+'\n'+ordinary('','Example B')],
+  ['literal calls in text fence',ordinary('text',literal)],
+  ['literal calls in true plain fence',ordinary('',literal)],
+  ['ordinary code with internal backticks',ordinary('python','print("'+f+'")\n'+literal)],
+  ['four-backtick fence protects shorter nested tool fence',ordinary('markdown',ordinary('tool_call',json)+'\n'+literal,four)],
+  ['tilde fence protects literal tool calls',ordinary('text',literal,tilde)],
+  ['unterminated text fence',f+'text\n'+literal],
+  ['unterminated plain fence',f+'\nExample\n'+literal],
+  ['unterminated ordinary nested fence',four+'markdown\n'+ordinary('tool_call',json)+'\n'+literal],
+  ['unknown JSON fence',ordinary('json',JSON.stringify({name:'not_a_tool',arguments:{example:literal}}))],
+  ['inline multiline ordinary fence with code-string backticks','Before. '+ordinary('python','print("'+f+'")\n'+literal)+' After.'],
+  ['CRLF ordinary block crossover',(ordinary('text','Example A')+'\n'+json+'\n'+ordinary('text','Example B')).replaceAll('\n','\r\n')],
+  ['longer ordinary closing delimiter',f+'text\n'+literal+'\n'+four],
+  ['plain Markdown JSON without an actual closing line',f+'\n'+json+'\n'+f+' text\nExample B\n'+f],
+ ];
+ for(const [name,input] of cases){
+  const actual={parsed:parse(input),visible:strip(input),sse:adapters.map(run=>run({speech:input,thought:''},parse,strip,{finish:()=>[]},[]))};
+  const expected={parsed:[],visible:input,sse:[{text:input,thought:''},{text:input,thought:''}]};
+  assert.deepEqual(actual,expected,name);
+ }
+ const opaque=ordinary('text','  '+literal+'\n'+json);
+ const realArgs={query:'literal <tool_call> [TOOL:get_system_info] '+f+' marker'};
+ const realFence=ordinary('tool_call',JSON.stringify({name:'web_search',arguments:realArgs}));
+ const adjacent=opaque+'\n'+realFence+'\n[TOOL:get_system_info]';
+ assert.deepEqual(parse(adjacent),[{name:'web_search',args:realArgs,hasArgs:true},{name:'get_system_info',args:{},hasArgs:false}]);
+ assert.equal(strip(adjacent),opaque);
+ assert.deepEqual(parse(ordinary('',json)),[{name:'get_system_info',args:{},hasArgs:true}],'legacy unlabeled tool fence');
+ const malformed=opaque+'\n<tool_call>{"name":"unfinished';
+ assert.equal(parse(malformed).length,1);
+ assert.ok(parse(malformed)[0].incompleteXml);
+ assert.equal(strip(malformed),opaque);
+});
+
+test('paired inline code spans keep tool examples literal without swallowing real adjacent calls',()=>{
+ const registry=fs.readFileSync(new URL('../src/lib/tools/registry.ts',import.meta.url),'utf8');
+ const a=registry.indexOf('function extractBalancedObject('),b=registry.indexOf('export function voiceCallableTools(',a);
+ const js=ts.transpileModule(registry.slice(a,b).replaceAll('export function','function').replace('export interface','interface'),{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.None}}).outputText;
+ const {parse,strip}=new Function('findHiddenXmlClose','stripToolXmlBlocks','ownSpec','externalTools',js+'\nreturn {parse:parseToolCalls,strip:stripToolCalls}')(stream.findHiddenXmlClose,stream.stripToolXmlBlocks,(n:string)=>['get_system_info','web_search'].includes(n),[]);
+ const chat=fs.readFileSync(new URL('../src/lib/api/chat-client.ts',import.meta.url),'utf8');
+ const adapters=['fetchOpenAiSse','fetchAnthropicSse'].map(provider=>{
+  const start=chat.indexOf('    const beforeToolStrip = state.speech;',chat.indexOf('export async function '+provider+'('));
+  const end=chat.indexOf('\n    };',chat.indexOf('    return {',start))+'\n    };'.length;
+  return new Function('state','parseToolCalls','stripToolCalls','toolCollector','toolSlots',chat.slice(start,end));
+ });
+ const t='\x60', d=t+t, f=d+t;
+ const example='[TOOL:get_system_info]';
+ const xml='<tool_call>{"name":"get_system_info"}</tool_call>';
+ const incomplete='<tool_call>{"name":"unfinished';
+ const real='[TOOL:web_search {"query":"real"}]';
+ const valid={name:'web_search',args:{query:'real'},hasArgs:true};
+ const opaqueCases=[
+  ['reported single tick','Use '+t+example+t+' as an example.'],
+  ['double ticks with a literal single tick','Use '+d+'literal '+t+' '+example+d+' as an example.'],
+  ['single ticks ignore longer nested runs','Use '+t+'literal '+d+' '+example+t+' as an example.'],
+  ['complete XML example','Use '+d+xml+d+' as an example.'],
+  ['incomplete XML example','Use '+t+incomplete+t+' as an example.'],
+  ['triple inline example','Use '+f+example+f+' as an example.'],
+  ['multiline triple inline JSON example','Use '+f+'{\n  "name":"get_system_info"\n}'+f+' as an example.'],
+  ['multiline triple inline labeled JSON example','Use '+f+'json {\n  "name":"get_system_info"\n}'+f+' as an example.'],
+  ['multiline triple inline explicit tool example','Use '+f+'tool_call {\n  "name":"get_system_info"\n}'+f+' as an example.'],
+  ['triple inline JSON example','Use '+f+'{"name":"get_system_info"}'+f+' as an example.'],
+  ['triple inline labeled JSON example','Use '+f+'json {"name":"get_system_info"}'+f+' as an example.'],
+  ['triple inline explicit syntax example','Use '+f+'tool_call {"name":"get_system_info"}'+f+' as an example.'],
+  ['line-leading triple inline example',f+example+f+' is an example.'],
+  ['multiline inline span','Use '+t+'line one\n'+example+t+' as an example.'],
+  ['multiline inline span with an invalid block-fence info string','Use '+t+'line one\n'+f+'literal '+example+t+' as an example.'],
+ ];
+ for(const [name,input] of opaqueCases){
+  const result={parsed:parse(input),visible:strip(input),sse:adapters.map(run=>run({speech:input,thought:''},parse,strip,{finish:()=>[]},[]))};
+  assert.deepEqual(result,{parsed:[],visible:input,sse:[{text:input,thought:''},{text:input,thought:''}]},name);
+  const adjacent=input+' '+real;
+  const mapped={text:input,thought:'',strippedToolMarkup:true,toolCalls:[{id:'call_0',name:'web_search',args_json:'{"query":"real"}',args:{query:'real'}}]};
+  assert.deepEqual(parse(adjacent),[valid],name+' adjacent real call');
+  assert.equal(strip(adjacent),input);
+  for(const run of adapters)assert.deepEqual(run({speech:adjacent,thought:''},parse,strip,{finish:()=>[]},[]),mapped,name);
+ }
+ for(const [name,input] of [
+  ['unmatched single','Unmatched '+t+' punctuation '+real],
+  ['unmatched double','Unmatched '+d+' punctuation '+real],
+  ['unmatched triple','Unmatched '+f+' punctuation '+real],
+  ['mismatched runs','Unmatched '+t+' punctuation '+real+' '+d],
+  ['mismatched longer closer','Unmatched '+f+' punctuation '+real+' '+f+t],
+  ['separate paragraphs','Unmatched '+t+' punctuation\n\n'+real+' '+t],
+  ['escaped opener','Escaped '+String.fromCharCode(92)+t+' punctuation '+real+' '+t],
+ ]){
+  assert.deepEqual(parse(input),[valid],name);
+  for(const run of adapters){
+   const result=run({speech:input,thought:''},parse,strip,{finish:()=>[]},[]);
+   assert.deepEqual(result.toolCalls,[{id:'call_0',name:'web_search',args_json:'{"query":"real"}',args:{query:'real'}}],name);
+  }
+ }
+ const toolFence=f+'tool_call\n{"name":"web_search","arguments":{"query":"real"}}\n'+f;
+ assert.deepEqual(parse(toolFence),[valid],'genuine tool fence remains executable');
+ const inlineExplicit='Example '+f+'tool_call {"name":"get_system_info"}'+f+'.';
+ const adjacentFence=inlineExplicit+'\n'+toolFence;
+ assert.deepEqual(parse(adjacentFence),[valid]);
+ assert.equal(strip(adjacentFence),inlineExplicit,'inline example must survive a following multiline reply');
+ assert.deepEqual(parse('Unmatched '+t+' punctuation\n'+toolFence+'\n'+t),[valid],'unmatched inline opener cannot swallow a genuine tool fence');
 });

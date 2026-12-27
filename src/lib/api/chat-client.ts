@@ -768,7 +768,7 @@ export async function fetchOpenAiSse(
   endpoint: string, headers: Record<string, string>, payload: Record<string, unknown>,
   cb: StreamCallbacks,
   timeouts?: { ttfbMs?: number; idleMs?: number; method?: string },
-): Promise<{ text: string; thought: string; toolCalls?: CollectedToolCall[] }> {
+): Promise<{ text: string; thought: string; toolCalls?: CollectedToolCall[]; strippedToolMarkup?: boolean }> {
   if (timeouts?.method === 'Local LLM' && Array.isArray(payload.messages) && payload.messages.some(hasImagePart)) {
     await verifyLocalVision(endpoint, cb.signal);
   }
@@ -981,6 +981,7 @@ export async function fetchOpenAiSse(
     const usage = meter.finish(localTimings);
     if (usage) cb.onUsage?.(usage);
     flushThinkStream(inThink, cb, state);
+    const beforeToolStrip = state.speech;
     let toolCalls = toolCollector.finish();
     if (toolCalls.length === 0) {
       const rawCombined = state.speech;
@@ -998,6 +999,7 @@ export async function fetchOpenAiSse(
     return {
       text: state.speech,
       thought: state.thought,
+      ...(state.speech !== beforeToolStrip ? { strippedToolMarkup: true } : {}),
       ...(toolCalls.length ? { toolCalls } : {}),
     };
   } catch (err: any) {
@@ -1265,7 +1267,7 @@ export async function fetchAnthropicSse(
   endpoint: string, headers: Record<string, string>, payload: Record<string, unknown>,
   cb: StreamCallbacks,
   timeouts?: { ttfbMs?: number; idleMs?: number; method?: string },
-): Promise<{ text: string; thought: string; toolCalls?: CollectedToolCall[] }> {
+): Promise<{ text: string; thought: string; toolCalls?: CollectedToolCall[]; strippedToolMarkup?: boolean }> {
   const dflt = sseTimeoutsFor(typeof timeouts?.method === 'string' ? timeouts.method : 'Anthropic');
   const ttfbMs = timeouts?.ttfbMs ?? dflt.ttfbMs;
   const idleMs = timeouts?.idleMs ?? dflt.idleMs;
@@ -1350,6 +1352,7 @@ export async function fetchAnthropicSse(
     flushThinkStream(inThink, cb, state);
     const usage = meter.finish();
     if (usage) cb.onUsage?.(usage);
+    const beforeToolStrip = state.speech;
     let toolCalls = toolSlots
       .filter((s) => s.name)
       .map((s, i) => ({
@@ -1373,6 +1376,7 @@ export async function fetchAnthropicSse(
     return {
       text: state.speech,
       thought: state.thought,
+      ...(state.speech !== beforeToolStrip ? { strippedToolMarkup: true } : {}),
       ...(toolCalls.length ? { toolCalls } : {}),
     };
   } catch (err: any) {
@@ -1923,6 +1927,7 @@ export async function runToolLoop(
 
     let calls: CollectedToolCall[] = [];
     let roundOut = '';
+    let roundMarkupStripped = false;
 
     for (let attempt = 0; attempt < 4; attempt++) {
       const roundMessages = [...working];
@@ -1980,6 +1985,7 @@ export async function runToolLoop(
           (payload as any).stream = true;
           const r = await fetchAnthropicSse(resolved.endpoint, headers, payload, roundCb);
           roundOut = r.text;
+          roundMarkupStripped = r.strippedToolMarkup === true;
           finalThought = r.thought || finalThought;
           calls = r.toolCalls ?? [];
         } else {
@@ -2002,6 +2008,7 @@ export async function runToolLoop(
           }
           const r = await fetchOpenAiSse(resolved.endpoint, headers, requestSampling(payload, resolved.method, snapshot.useEndpointSamplers), roundCb, { method: resolved.method });
           roundOut = r.text;
+          roundMarkupStripped = r.strippedToolMarkup === true;
           finalThought = r.thought || finalThought;
           calls = r.toolCalls ?? [];
         }
@@ -2032,7 +2039,13 @@ export async function runToolLoop(
     if (longLoopStopped) break;
 
     if (calls.length === 0) {
-      finalText = roundOut || roundText;
+      // A provider's sanitized output is authoritative even when empty.
+      // Ordinary callbacks can still recover a missing final text value.
+      if (roundMarkupStripped && !roundOut.trim()) {
+        if (roundEmitted && roundText) emitText?.('', '');
+        throw new Error('Empty response');
+      }
+      finalText = roundMarkupStripped ? roundOut : (roundOut || roundText);
       if (finalText && !roundEmitted) emitText?.(finalText, finalText);
       break;
     }
