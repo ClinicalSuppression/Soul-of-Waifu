@@ -1177,26 +1177,57 @@ test('explicit Save and close-time save share one pending transaction without pr
 
 test('simultaneously mounted modal Escape handlers cannot dismiss an unrelated pending voice save',async()=>{
  const app=fs.readFileSync(new URL('../src/App.svelte',import.meta.url),'utf8');
- for(const name of ['VoiceModal','ExpressionsModal','AboutModal'])assert.ok(app.includes(`<${name} />`));
+ for(const name of ['VoiceModal','ExpressionsModal','AboutModal','CharacterDetailModal'])assert.ok(app.includes(`<${name} />`));
  const source=fs.readFileSync(new URL('../src/lib/components/modals/VoiceModal.svelte',import.meta.url),'utf8');
  const a=source.indexOf('  async function saveSettings('),b=source.indexOf('</script>',a);
  const voiceJs=ts.transpileModule(source.slice(a,b),{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.None}}).outputText;
  function other(name:string,dialogStore:any,open:boolean){
   const src=fs.readFileSync(new URL(`../src/lib/components/modals/${name}.svelte`,import.meta.url),'utf8');
+  assert.match(src,/<svelte:window onkeydown=\{handleKeydown\}/);
   const a=src.indexOf('  function close()'),b=src.indexOf('\n  }',src.indexOf('  function handleKeydown(',a))+4;
   const js=ts.transpileModule(src.slice(a,b),{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.None}}).outputText;
   return new Function('dialogStore','isOpen',js+'\nreturn handleKeydown')(dialogStore,open);
  }
- for(const mode of ['failure','success','hidden voice expressions','hidden voice about']){
+ for(const mode of ['failure','success','hidden voice expressions','hidden voice about','hidden voice character_detail']){
   let complete!:(saved:boolean)=>void;const pending=new Promise<boolean>(r=>{complete=r});let writes=0,closed=0;const toasts:string[]=[];
-  const dialogStore={activeModal:{type:mode.startsWith('hidden voice')?mode.split(' ').at(-1):'voice'},closeModal(){closed++;this.activeModal={type:'none'}}};
+  const dialogStore={confirmState:{isOpen:false},inputState:{isOpen:false},selectState:{isOpen:false},activeModal:{type:mode.startsWith('hidden voice')?mode.split(' ').at(-1):'voice'},closeModal(){closed++;this.activeModal={type:'none'}}};
   const deps={isOpen:!mode.startsWith('hidden voice'),charData:{id:'Target',name:'Target'},showModels:false,collectFields:()=>({}),validateDualVoiceDraft:()=>true,writeMirrors:()=>{writes++;return pending},clearClip(){},sow_toast:(_m:string,_t:string,kind:string)=>toasts.push(kind),t:{toasts:{voiceSaveFailed:'Save failed',voiceSaved:'{name} saved',ttsSettingsTitle:'Voice'}},dialogStore,console:{warn(){}}};
   const voice=new Function(...Object.keys(deps),'let savingVoice=false;\n'+voiceJs+'\nreturn {saveSettings,handleKeydown}')(...Object.values(deps));
-  const expr=other('ExpressionsModal',dialogStore,mode==='hidden voice expressions'),about=other('AboutModal',dialogStore,mode==='hidden voice about');
-  const event={key:'Escape'};
-  if(mode.startsWith('hidden voice')){voice.handleKeydown(event);assert.equal(writes,0);assert.equal(closed,0);expr(event);about(event);assert.equal(closed,1);continue;}
-  const save=voice.saveSettings();voice.handleKeydown(event);expr(event);about(event);assert.equal(writes,1);assert.equal(closed,0,mode);assert.equal(dialogStore.activeModal.type,'voice');
+  const expr=other('ExpressionsModal',dialogStore,mode==='hidden voice expressions'),about=other('AboutModal',dialogStore,mode==='hidden voice about'),detail=other('CharacterDetailModal',dialogStore,mode==='hidden voice character_detail');
+  const event={key:'Escape',stopPropagation(){}};
+  if(mode.startsWith('hidden voice')){voice.handleKeydown(event);assert.equal(writes,0);assert.equal(closed,0);expr(event);about(event);if(mode==='hidden voice character_detail'){for(const state of [dialogStore.confirmState,dialogStore.inputState,dialogStore.selectState]){state.isOpen=true;detail(event);assert.equal(closed,0);state.isOpen=false;}detail({key:'Enter'});detail({key:'Escape',defaultPrevented:true});assert.equal(closed,0);}detail(event);assert.equal(closed,1);continue;}
+  const save=voice.saveSettings();voice.handleKeydown(event);expr(event);about(event);detail(event);assert.equal(writes,1);assert.equal(closed,0,mode);assert.equal(dialogStore.activeModal.type,'voice');
   complete(mode==='success');await save;assert.equal(closed,mode==='success'?1:0);assert.deepEqual(toasts,[mode==='success'?'success':'warning']);
+ }
+});
+
+test('nested prompt Escape is consumed before Character Detail sees the same event',()=>{
+ const read=(path:string)=>fs.readFileSync(new URL('../src/lib/'+path,import.meta.url),'utf8');
+ const transpile=(raw:string)=>ts.transpileModule(raw,{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.None}}).outputText;
+ const detailSource=read('components/modals/CharacterDetailModal.svelte');
+ const detailJs=transpile(detailSource.slice(detailSource.indexOf('  function close()'),detailSource.indexOf('  const pageMeta')));
+ const storeSource=read('stores/dialog.svelte.ts');
+ const methods=transpile('class Fixture {\n'+storeSource.slice(storeSource.indexOf('  resolveConfirm(value:'),storeSource.indexOf('  prompt('))+storeSource.slice(storeSource.indexOf('  resolvePrompt(value:'),storeSource.indexOf('  select('))+storeSource.slice(storeSource.indexOf('  resolveSelect(value:'),storeSource.indexOf('  openModal('))+'\n}');
+ const Fixture=new Function(methods+'\nreturn Fixture')();
+ for(const mode of ['input','multiline','confirm','select']){
+  const dialogStore=new Fixture();let closed=0,resolution:unknown='pending';
+  dialogStore.activeModal={type:'character_detail'};dialogStore.closeModal=()=>{closed++;dialogStore.activeModal.type=null};
+  dialogStore.confirmState={isOpen:mode==='confirm',resolve:(value:unknown)=>{resolution=value}};
+  dialogStore.inputState={isOpen:mode==='input'||mode==='multiline',multiline:mode==='multiline',resolve:(value:unknown)=>{resolution=value}};
+  dialogStore.selectState={isOpen:mode==='select',resolve:(value:unknown)=>{resolution=value}};
+  const detail=new Function('dialogStore','isOpen',detailJs+'\nreturn handleKeydown')(dialogStore,true);
+  const name=mode==='confirm'?'SowConfirmDialog':mode==='select'?'SowSelectDialog':'SowInputDialog';
+  const source=read('components/common/'+name+'.svelte');
+  const start=source.indexOf(mode==='confirm'?'  function cancel()':'  function handleSubmit()');
+  const fn=mode==='input'||mode==='multiline'?'handleKeydown':'onKeydown';
+  const nested=new Function('dialogStore','confirm','isTopModal','id','inputVal','selected',transpile(source.slice(start,source.indexOf('</script>',start)))+'\nreturn '+fn)(dialogStore,dialogStore.confirmState,()=>true,Symbol(),'hello','choice');
+  const makeEvent=(key='Escape')=>({key,defaultPrevented:false,stopped:false,isComposing:false,preventDefault(){this.defaultPrevented=true},stopPropagation(){this.stopped=true}});
+  const first=makeEvent();nested(first);
+  // Input runs on the field, select/confirm on the window itself. A window
+  // listener's stopPropagation does not suppress other same-target listeners.
+  if(mode==='confirm'||mode==='select'||!first.stopped)detail(first);
+  assert.equal(closed,0,mode);assert.equal(dialogStore.activeModal.type,'character_detail');assert.equal(resolution,mode==='confirm'?false:null,mode);
+  detail(makeEvent());assert.equal(closed,1,mode);
  }
 });
 

@@ -183,11 +183,21 @@ impl TtsSttService {
         let cut = cut.trim_matches('_');
         if cut.is_empty() {
             "preview".to_string()
-        } else if Self::is_mixed_cache_stem(cut) {
-            // Imported ordinary logical IDs must not occupy the reserved mixed namespace.
-            format!("legacy_{cut}")
         } else {
-            cut.to_string()
+            let lower = cut.to_ascii_lowercase();
+            if Self::is_mixed_cache_stem(&lower) ||
+                lower.strip_prefix("legacy_").is_some_and(Self::is_mixed_cache_stem) {
+                // A dot cannot occur in a normally sanitized ID. Reserve a
+                // separate namespace for mixed-shaped and old escaped IDs,
+                // including case variants on Windows. Hash the original ID
+                // so exceptional IDs map independently. Old ambiguous files
+                // remain available by explicit path and are not claimed here.
+                use sha2::{Digest, Sha256};
+                let hash = format!("{:x}", Sha256::digest(mid.as_bytes()));
+                format!("sow_ordinary_v2.{}", &hash[..32])
+            } else {
+                cut.to_string()
+            }
         }
     }
     pub fn speak(
@@ -229,6 +239,31 @@ mod mixed_storage_tests {
         assert!(TtsSttService::matches_generation_audio_file("actual-message", "0123456789", &protected_file));
         assert!(!TtsSttService::matches_generation_audio_file(imported, "0123456789", &protected_file));
         assert!(!TtsSttService::matches_generation_audio_file("actual-message", "bad", &protected_file));
+    }
+    #[test]
+    fn exceptional_ordinary_ids_cannot_alias_mixed_or_legacy_escape_names() {
+        let mixed = TtsSttService::mixed_storage_stem("actual-message", "0123456789").unwrap();
+        let escaped = format!("legacy_{mixed}");
+        let uppercase = mixed.to_ascii_uppercase();
+        let upper_escape = escaped.to_ascii_uppercase();
+        let chunk = format!("{mixed}_s001");
+        let ids = [&mixed, &escaped, &uppercase, &upper_escape, &chunk];
+        let ordinary: Vec<_> = ids.iter().map(|id| TtsSttService::sanitize_message_id(id)).collect();
+        for (i, stem) in ordinary.iter().enumerate() {
+            assert!(stem.starts_with("sow_ordinary_v2."), "{}: {stem}", ids[i]);
+            assert_ne!(stem.to_ascii_lowercase(), mixed.to_ascii_lowercase());
+            assert_ne!(stem.to_ascii_lowercase(), escaped.to_ascii_lowercase());
+            assert_ne!(*stem, TtsSttService::sanitize_message_id(stem));
+            for (j, other) in ordinary.iter().enumerate() {
+                if i != j { assert_ne!(stem, other); }
+                assert_eq!(TtsSttService::matches_legacy_message_audio_file(ids[i], &format!("{other}.wav")), i == j);
+                assert_eq!(TtsSttService::matches_message_audio_file(ids[i], &format!("{other}_s001.wav")), i == j);
+            }
+            assert!(!TtsSttService::matches_legacy_message_audio_file(ids[i], &format!("{escaped}.wav")));
+            assert!(!TtsSttService::matches_message_audio_file(ids[i], &format!("{mixed}.wav")));
+        }
+        assert_eq!(TtsSttService::sanitize_message_id("msg-123"), "msg-123");
+        assert!(TtsSttService::matches_generation_audio_file("actual-message", "0123456789", &format!("{mixed}.wav")));
     }
     #[test]
     fn long_mixed_ids_preserve_logical_identity_and_isolate_generations() {

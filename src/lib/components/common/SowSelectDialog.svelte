@@ -19,6 +19,7 @@
   }
   function onKeydown(e: KeyboardEvent) {
     if (e.key === 'Escape' && dialogStore.selectState.isOpen) {
+      e.preventDefault();
       e.stopPropagation();
       cancel();
     }

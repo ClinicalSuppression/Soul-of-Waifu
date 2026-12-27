@@ -1522,6 +1522,11 @@ impl StorageService {
         if !found && !expected_audio.is_empty() {
             return Ok(false);
         }
+        // A queued voice-cache deletion can remove this recording before
+        // the shard-locked attachment runs. Never persist a missing file.
+        if !std::path::Path::new(&audio_path).is_file() {
+            return Ok(false);
+        }
         if let Some(extra) = msg.extra.get_mut("extra").and_then(serde_json::Value::as_object_mut) {
             extra.remove("tts_audio");
         }
@@ -1818,7 +1823,7 @@ mod live_audio_storage_tests {
                 return;
             }
         };
-        PathResolver::set_data_root_override(Some(root));
+        PathResolver::set_data_root_override(Some(root.clone()));
         let char_name = "Audio CAS fixture";
         let message = ShardChatMessage {
             message_id: "m".into(), sequence_number: 1, author_name: char_name.into(), is_user: false,
@@ -1835,12 +1840,29 @@ mod live_audio_storage_tests {
         shard.chats.insert("other".into(), session);
         StorageService::save_character_shard(char_name, shard).unwrap();
 
+        // Real synthetic files exercise the recorder path and the deletion race.
+        let recording = |name: &str| root.join(name).to_string_lossy().replace('\\', "/");
+        let first = recording("first.wav");
+        let next = recording("new.wav");
+        let stale = recording("stale.wav");
+        let premature = recording("premature.wav");
+        let late = recording("late.wav");
+        let deleted = recording("deleted.wav");
+        let directory = recording("directory.wav");
+        for path in [&first, &next, &stale, &premature, &late, &deleted] {
+            std::fs::write(path, b"synthetic").unwrap();
+        }
+        std::fs::remove_file(&deleted).unwrap();
+        std::fs::create_dir(&directory).unwrap();
         let write = |variant: &str, text: &str, audio: &[String], path: &str| {
             StorageService::set_message_audio_if_current(char_name, "origin", "m", variant, text, audio, path.into()).unwrap()
         };
-        assert!(write("default", "old text", &[], "first.wav"));
-        assert!(!write("default", "old text", &[], "stale.wav"));
-        assert!(!write("regen_0", "new text", &["first.wav".into()], "premature.wav"));
+        assert!(!write("default", "old text", &[], &deleted));
+        assert!(!write("default", "old text", &[], &directory));
+        assert!(!StorageService::get_character_shard(char_name).unwrap().chats["origin"].chat_content["m"].extra.contains_key("tts_audio"));
+        assert!(write("default", "old text", &[], &first));
+        assert!(!write("default", "old text", &[], &stale));
+        assert!(!write("regen_0", "new text", &[first.clone()], &premature));
 
         // Simulate a variant change committing before the delayed recording.
         let mut shard = StorageService::get_character_shard(char_name).unwrap();
@@ -1848,15 +1870,15 @@ mod live_audio_storage_tests {
         message.current_variant_id = "regen_0".into();
         message.extra.remove("tts_audio");
         StorageService::save_character_shard(char_name, shard).unwrap();
-        assert!(!write("default", "old text", &[], "late.wav"));
-        assert!(write("regen_0", "new text", &[], "new.wav"));
+        assert!(!write("default", "old text", &[], &late));
+        assert!(write("regen_0", "new text", &[], &next));
 
         // An edit with the same variant ID also makes the old text stale.
         StorageService::edit_chat_message(char_name, Some("origin"), "m", "edited").unwrap();
-        assert!(!write("regen_0", "new text", &["new.wav".into()], "late.wav"));
+        assert!(!write("regen_0", "new text", &[next.clone()], &late));
         // Keep legacy setter behavior, but disallow replacing a newer recording.
         StorageService::set_message_extra(char_name, Some("origin"), "m", "tts_audio", json!(["replacement.wav"])).unwrap();
-        assert!(!write("regen_0", "edited", &["new.wav".into()], "late.wav"));
+        assert!(!write("regen_0", "edited", &[next.clone()], &late));
         let shard = StorageService::get_character_shard(char_name).unwrap();
         assert_eq!(shard.chats["origin"].chat_content["m"].extra["tts_audio"], json!(["replacement.wav"]));
         assert!(!shard.chats["other"].chat_content["m"].extra.contains_key("tts_audio"));

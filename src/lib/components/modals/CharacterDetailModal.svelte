@@ -238,6 +238,13 @@
   function close() {
     dialogStore.closeModal();
   }
+  function handleKeydown(e: KeyboardEvent) {
+    if (isOpen && e.key === 'Escape' && !e.defaultPrevented &&
+        !dialogStore.confirmState.isOpen && !dialogStore.inputState.isOpen && !dialogStore.selectState.isOpen) {
+      e.stopPropagation();
+      close();
+    }
+  }
   const pageMeta = $derived<Record<DetailPage, { title: string }>>({
     identity: { title: t.tabTitles.identity },
     scenario: { title: t.tabTitles.scenario },
@@ -327,12 +334,13 @@
     }));
   });
 </script>
+<svelte:window onkeydown={handleKeydown} />
 {#if isOpen && item}
   <div
     transition:fade={{ duration: 200, easing: cubicOut }}
     class="fixed inset-0 z-50 bg-black/80 backdrop-blur-md flex items-center justify-center p-4"
     onclick={(e) => { if (e.target === e.currentTarget) close(); }}
-    onkeydown={(e) => { if (e.key === 'Escape') close(); }}
+    onkeydown={handleKeydown}
     role="dialog"
     aria-modal="true"
     tabindex="-1"

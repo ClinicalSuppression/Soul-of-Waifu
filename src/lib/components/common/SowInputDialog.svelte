@@ -15,6 +15,8 @@
     if (e.key === 'Enter' && !e.isComposing && (!dialogStore.inputState.multiline || e.ctrlKey || e.metaKey)) {
       handleSubmit();
     } else if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
       dialogStore.resolvePrompt(null);
     }
   }
