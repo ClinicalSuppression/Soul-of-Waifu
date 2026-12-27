@@ -259,3 +259,24 @@ test('stale chat result and stale catch still cancel their specific captured own
  assert.equal(run(resultBody),false);assert.deepEqual(calls,[owner]);
  assert.equal(run(catchBody),false);assert.deepEqual(calls,[owner,owner]);
 });
+
+test('voice caller sends malformed XML-only tool errors back through successive tool rounds',async()=>{
+ const registry=fs.readFileSync(new URL('../src/lib/tools/registry.ts',import.meta.url),'utf8');
+ const a=registry.indexOf('export function parseToolCalls('),b=registry.indexOf('export function stripToolCalls(',a);
+ const parserJs=ts.transpileModule(registry.slice(a,b).replace('export function','function'),{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.None}}).outputText;
+ const parse=new Function('findHiddenXmlClose','TOOL_TAG_HEAD_RE',parserJs+'\nreturn parseToolCalls')(stream.findHiddenXmlClose,/\[TOOL:\s*([A-Za-z0-9_.-]+)\s*/g);
+ const calling=fs.readFileSync(new URL('../src/lib/stores/calling.svelte.ts',import.meta.url),'utf8');
+ const start=calling.indexOf('      let finalSpeech = speech || full;');
+ const end=calling.indexOf('        finalSpeech = stripToolCalls(finalSpeech);',start)+'        finalSpeech = stripToolCalls(finalSpeech);'.length;
+ assert.ok(start>=0&&end>start);
+ const fragment=calling.slice(start,end)+'\n      }\n      return finalSpeech;';
+ const wrapped='async function run(speech:string){'+fragment.replace("await import('../tools/registry')",'mockRegistry')+'}';
+ const body=ts.transpileModule(wrapped,{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.None}}).outputText;
+ const malformed='<tool_call>{"name":"lookup","arguments":{"value":"oops}}</tool_call>';
+ const messages:any[]=[];let executed=0;
+ const bindings={mockRegistry:{parseToolCalls:parse,stripToolCalls:stream.stripToolXmlBlocks,isVoiceCallable:()=>true,executeTool:async()=>{executed++;return null}},full:'',toolsEnabled:true,baseMessages:[],liveOwner:null,myTurn:1,ttsStore:{},snapshot:{},char:{name:'Test'},signal:new AbortController().signal,enabledMap:{},voiceToolResultText:()=>'',sendViaActiveProvider:async(convo:any[])=>{messages.push(convo.at(-1));return{text:messages.length===1?malformed:'Visible.'}}};
+ const run=new Function(...Object.keys(bindings),body+'\nreturn run')(...Object.values(bindings));
+ assert.equal(await run.call({turnEpoch:1,callIsStopped:false},malformed),'Visible.');
+ assert.equal(messages.length,2);assert.equal(executed,0);
+ assert.ok(messages.every(m=>m.content.includes('TOOL_ARGS_INVALID')&&m.content.includes('XML_BAD_JSON')));
+});

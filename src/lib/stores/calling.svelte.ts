@@ -1639,7 +1639,8 @@ export class CallingStore {
       }
 
       let finalSpeech = speech || full;
-      if (toolsEnabled && finalSpeech.includes('[TOOL:')) {
+      const hasVoiceToolMarker=(value:string)=>value.includes('[TOOL:') || /<tool_call\s*>/i.test(value);
+      if (toolsEnabled && hasVoiceToolMarker(finalSpeech)) {
         const { parseToolCalls, stripToolCalls, isVoiceCallable, executeTool } =
           await import('../tools/registry');
         const convo = [...baseMessages, { role: 'assistant', content: finalSpeech }] as any[];
@@ -1700,7 +1701,7 @@ export class CallingStore {
           );
           finalSpeech = roundSpeech || roundRes.text;
           convo.push({ role: 'assistant', content: finalSpeech });
-          if (!finalSpeech.includes('[TOOL:')) break;
+          if (!hasVoiceToolMarker(finalSpeech)) break;
         }
         finalSpeech = stripToolCalls(finalSpeech);
       }
