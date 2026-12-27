@@ -279,6 +279,12 @@ pub async fn tts_concat_chunks(
     })
 }
 fn write_full_message_audio(character_name: &str, mid: &str, persisted_mixed: bool, samples: &[f32], sample_rate: u32) -> Result<std::path::PathBuf, String> {
+    write_full_message_audio_with(character_name, mid, persisted_mixed, samples, sample_rate, write_wav_pcm16_file)
+}
+fn write_full_message_audio_with(
+    character_name: &str, mid: &str, persisted_mixed: bool, samples: &[f32], sample_rate: u32,
+    write_mixed: impl FnOnce(std::fs::File, &[f32], u32) -> std::io::Result<()>,
+) -> Result<std::path::PathBuf, String> {
     // Only persistent mixed full-message synthesis needs a private generation
     // path. Ordinary speech and ephemeral call/preview paths remain unchanged.
     if persisted_mixed {
@@ -292,7 +298,12 @@ fn write_full_message_audio(character_name: &str, mid: &str, persisted_mixed: bo
                 Ok(file) => {
                     // Never truncate a sibling recording, even if a random
                     // generation token collides with an existing filename.
-                    write_wav_pcm16_file(file, samples, sample_rate).map_err(|e| format!("TTS_WRITE_FAILED: {}", e))?;
+                    if let Err(e) = write_mixed(file, samples, sample_rate) {
+                        // create_new gave this attempt exclusive ownership of
+                        // the path; the writer has dropped its file handle.
+                        let _ = std::fs::remove_file(&out);
+                        return Err(format!("TTS_WRITE_FAILED: {}", e));
+                    }
                     return Ok(out);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -307,6 +318,54 @@ fn write_full_message_audio(character_name: &str, mid: &str, persisted_mixed: bo
     }
     write_wav_pcm16(&out, samples, sample_rate).map_err(|e| format!("TTS_WRITE_FAILED: {}", e))?;
     Ok(out)
+}
+#[cfg(test)]
+mod full_message_audio_write_tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn failed_owned_mixed_write_removes_only_the_new_partial_file() {
+        const ROOT_ENV: &str = "SOW_FAILED_MIXED_WRITE_TEST_ROOT";
+        let root = match std::env::var_os(ROOT_ENV) {
+            Some(root) => std::path::PathBuf::from(root),
+            None => {
+                let parent = std::env::temp_dir();
+                let root = parent.join(format!("sow-failed-mixed-write-{}", uuid::Uuid::new_v4()));
+                std::fs::create_dir(&root).unwrap();
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "commands::tts_stt::full_message_audio_write_tests::failed_owned_mixed_write_removes_only_the_new_partial_file", "--nocapture"])
+                    .env(ROOT_ENV, &root).output().unwrap();
+                if root.parent() == Some(parent.as_path()) { std::fs::remove_dir_all(&root).unwrap(); }
+                assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+                assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+                return;
+            }
+        };
+        crate::services::path_resolver::PathResolver::set_data_root_override(Some(root));
+        let samples = [0.0, 0.5, -0.5];
+        let sibling = write_full_message_audio("Fixture", "same", true, &samples, 22050).unwrap();
+        let ordinary = write_full_message_audio("Fixture", "same", false, &samples, 22050).unwrap();
+        let sibling_bytes = std::fs::read(&sibling).unwrap();
+        let ordinary_bytes = std::fs::read(&ordinary).unwrap();
+        let entries = || std::fs::read_dir(sibling.parent().unwrap()).unwrap()
+            .map(|e| e.unwrap().path()).collect::<std::collections::HashSet<_>>();
+        let before = entries();
+        for failure in ["write_all", "flush"] {
+            let error = write_full_message_audio_with("Fixture", "same", true, &samples, 22050,
+                |mut file, _, _| {
+                    file.write_all(b"RIFF partial fixture").unwrap();
+                    Err(std::io::Error::other(failure))
+                }).unwrap_err();
+            assert!(error.contains("TTS_WRITE_FAILED") && error.contains(failure));
+            assert_eq!(entries(), before, "partial {failure} left a new file");
+            assert_eq!(std::fs::read(&sibling).unwrap(), sibling_bytes);
+            assert_eq!(std::fs::read(&ordinary).unwrap(), ordinary_bytes);
+        }
+        let next = write_full_message_audio("Fixture", "same", true, &samples, 22050).unwrap();
+        assert_ne!(next, sibling);
+        assert_eq!(std::fs::read(&next).unwrap(), sibling_bytes);
+    }
 }
 pub fn write_wav_pcm16(path: &std::path::Path, samples: &[f32], sample_rate: u32) -> std::io::Result<()> {
     write_wav_pcm16_file(std::fs::File::create(path)?, samples, sample_rate)

@@ -33,6 +33,7 @@
   } from 'lucide-svelte';
   import { fade, scale } from 'svelte/transition';
   import { cubicOut } from 'svelte/easing';
+  import { isTopModal, pushModal } from '../common/modalStack.svelte';
   const t = $derived(i18n.pick(ruModalCharacterDetail, enModalCharacterDetail));
   const PROVIDER_OPTIONS = [
     'Local LLM', 'Open AI', 'OpenRouter', 'Mistral AI', 'Anthropic',
@@ -235,12 +236,18 @@
     'w-full px-3 py-2 rounded-xl text-left hover:bg-white/10 flex items-center gap-2.5 cursor-pointer transition-colors text-[13px] text-white/85';
   const iconCls = 'w-4 h-4 text-white/60 shrink-0';
   const isOpen = $derived(dialogStore.activeModal.type === 'character_detail' && !!item);
+  const detailId = Symbol('character-detail');
+  $effect(() => {
+    if (!isOpen) return;
+    return pushModal(detailId);
+  });
   function close() {
     dialogStore.closeModal();
   }
   function handleKeydown(e: KeyboardEvent) {
-    if (isOpen && e.key === 'Escape' && !e.defaultPrevented &&
+    if (isOpen && isTopModal(detailId) && e.key === 'Escape' && !e.defaultPrevented &&
         !dialogStore.confirmState.isOpen && !dialogStore.inputState.isOpen && !dialogStore.selectState.isOpen) {
+      e.preventDefault();
       e.stopPropagation();
       close();
     }

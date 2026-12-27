@@ -1186,7 +1186,7 @@ test('simultaneously mounted modal Escape handlers cannot dismiss an unrelated p
   assert.match(src,/<svelte:window onkeydown=\{handleKeydown\}/);
   const a=src.indexOf('  function close()'),b=src.indexOf('\n  }',src.indexOf('  function handleKeydown(',a))+4;
   const js=ts.transpileModule(src.slice(a,b),{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.None}}).outputText;
-  return new Function('dialogStore','isOpen',js+'\nreturn handleKeydown')(dialogStore,open);
+  return new Function('dialogStore','isOpen','isTopModal','detailId',js+'\nreturn handleKeydown')(dialogStore,open,()=>true,Symbol());
  }
  for(const mode of ['failure','success','hidden voice expressions','hidden voice about','hidden voice character_detail']){
   let complete!:(saved:boolean)=>void;const pending=new Promise<boolean>(r=>{complete=r});let writes=0,closed=0;const toasts:string[]=[];
@@ -1194,11 +1194,35 @@ test('simultaneously mounted modal Escape handlers cannot dismiss an unrelated p
   const deps={isOpen:!mode.startsWith('hidden voice'),charData:{id:'Target',name:'Target'},showModels:false,collectFields:()=>({}),validateDualVoiceDraft:()=>true,writeMirrors:()=>{writes++;return pending},clearClip(){},sow_toast:(_m:string,_t:string,kind:string)=>toasts.push(kind),t:{toasts:{voiceSaveFailed:'Save failed',voiceSaved:'{name} saved',ttsSettingsTitle:'Voice'}},dialogStore,console:{warn(){}}};
   const voice=new Function(...Object.keys(deps),'let savingVoice=false;\n'+voiceJs+'\nreturn {saveSettings,handleKeydown}')(...Object.values(deps));
   const expr=other('ExpressionsModal',dialogStore,mode==='hidden voice expressions'),about=other('AboutModal',dialogStore,mode==='hidden voice about'),detail=other('CharacterDetailModal',dialogStore,mode==='hidden voice character_detail');
-  const event={key:'Escape',stopPropagation(){}};
+  const event={key:'Escape',preventDefault(){},stopPropagation(){}};
   if(mode.startsWith('hidden voice')){voice.handleKeydown(event);assert.equal(writes,0);assert.equal(closed,0);expr(event);about(event);if(mode==='hidden voice character_detail'){for(const state of [dialogStore.confirmState,dialogStore.inputState,dialogStore.selectState]){state.isOpen=true;detail(event);assert.equal(closed,0);state.isOpen=false;}detail({key:'Enter'});detail({key:'Escape',defaultPrevented:true});assert.equal(closed,0);}detail(event);assert.equal(closed,1);continue;}
   const save=voice.saveSettings();voice.handleKeydown(event);expr(event);about(event);detail(event);assert.equal(writes,1);assert.equal(closed,0,mode);assert.equal(dialogStore.activeModal.type,'voice');
   complete(mode==='success');await save;assert.equal(closed,mode==='success'?1:0);assert.deepEqual(toasts,[mode==='success'?'success':'warning']);
  }
+});
+
+test('Character Detail and Command Palette close only the top modal on Escape',()=>{
+ const read=(path:string)=>fs.readFileSync(new URL('../src/lib/components/'+path,import.meta.url),'utf8');
+ const transpile=(raw:string)=>ts.transpileModule(raw,{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.None}}).outputText;
+ const stackSource=read('common/modalStack.svelte.ts');
+ const stack=new Function(transpile(stackSource.slice(0,stackSource.indexOf('const FOCUSABLE')).replaceAll('export function','function'))+'\nreturn {pushModal,isTopModal}')();
+ const detailSource=read('modals/CharacterDetailModal.svelte');
+ const paletteSource=read('common/CommandPalette.svelte');
+ const detailJs=transpile(detailSource.slice(detailSource.indexOf('  function close()'),detailSource.indexOf('  const pageMeta')));
+ const paletteJs=transpile(paletteSource.slice(paletteSource.indexOf('  function onKeydown('),paletteSource.indexOf('  $effect(',paletteSource.indexOf('  function onKeydown('))));
+ const detailId=Symbol('character-detail'),paletteId=Symbol('command-palette');
+ for(const order of ['detail-first','palette-first']){
+  let detailOpen=true,paletteOpen=true,detailClosed=0,paletteClosed=0;
+  const unregisterDetail=stack.pushModal(detailId),unregisterPalette=stack.pushModal(paletteId);
+  const dialogStore={confirmState:{isOpen:false},inputState:{isOpen:false},selectState:{isOpen:false},closeModal(){detailOpen=false;detailClosed++;unregisterDetail()}};
+  const detail=new Function('dialogStore','isOpen','isTopModal','detailId',detailJs+'\nreturn handleKeydown')(dialogStore,detailOpen,stack.isTopModal,detailId);
+  const palette=new Function('isTopModal','paletteId','open','close',paletteJs+'\nreturn onKeydown')(stack.isTopModal,paletteId,paletteOpen,()=>{paletteOpen=false;paletteClosed++;unregisterPalette()});
+  const event=()=>({key:'Escape',defaultPrevented:false,preventDefault(){this.defaultPrevented=true},stopPropagation(){}});
+  const e=event();if(order==='detail-first'){detail(e);palette(e)}else{palette(e);detail(e)}
+  assert.equal(paletteClosed,1,order);assert.equal(detailClosed,0,order);assert.equal(detailOpen,true,order);
+  detail(event());assert.equal(detailClosed,1,order);
+ }
+ assert.match(detailSource,/pushModal\(detailId\)/);assert.match(detailSource,/if \(!isOpen\) return/);
 });
 
 test('nested prompt Escape is consumed before Character Detail sees the same event',()=>{
@@ -1215,7 +1239,7 @@ test('nested prompt Escape is consumed before Character Detail sees the same eve
   dialogStore.confirmState={isOpen:mode==='confirm',resolve:(value:unknown)=>{resolution=value}};
   dialogStore.inputState={isOpen:mode==='input'||mode==='multiline',multiline:mode==='multiline',resolve:(value:unknown)=>{resolution=value}};
   dialogStore.selectState={isOpen:mode==='select',resolve:(value:unknown)=>{resolution=value}};
-  const detail=new Function('dialogStore','isOpen',detailJs+'\nreturn handleKeydown')(dialogStore,true);
+  const detail=new Function('dialogStore','isOpen','isTopModal','detailId',detailJs+'\nreturn handleKeydown')(dialogStore,true,()=>true,Symbol());
   const name=mode==='confirm'?'SowConfirmDialog':mode==='select'?'SowSelectDialog':'SowInputDialog';
   const source=read('components/common/'+name+'.svelte');
   const start=source.indexOf(mode==='confirm'?'  function cancel()':'  function handleSubmit()');
