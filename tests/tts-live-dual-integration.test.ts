@@ -280,3 +280,22 @@ test('voice caller sends malformed XML-only tool errors back through successive 
  assert.equal(messages.length,2);assert.equal(executed,0);
  assert.ok(messages.every(m=>m.content.includes('TOOL_ARGS_INVALID')&&m.content.includes('XML_BAD_JSON')));
 });
+
+test('cancelled XML voice tool rounds cannot dispatch further tools or follow-up provider work',async()=>{
+ const calling=fs.readFileSync(new URL('../src/lib/stores/calling.svelte.ts',import.meta.url),'utf8');
+ const start=calling.indexOf('      let finalSpeech = speech || full;');
+ const end=calling.indexOf('        finalSpeech = stripToolCalls(finalSpeech);',start)+'        finalSpeech = stripToolCalls(finalSpeech);'.length;
+ const wrapped='async function run(speech:string){'+(calling.slice(start,end)+'\n      }\n      return finalSpeech;').replace("await import('../tools/registry')",'mockRegistry')+'}';
+ const js=ts.transpileModule(wrapped,{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.None}}).outputText;
+ const xml='<tool_call>{"name":"lookup","arguments":{}}</tool_call>';
+ for(const phase of ['tool','provider']){
+  const ctx={turnEpoch:1,callIsStopped:false};
+  const abort=new AbortController();let tools=0,providers=0;
+  const cancel=()=>{ctx.turnEpoch++;abort.abort()};
+  const bindings={mockRegistry:{parseToolCalls:()=>phase==='tool'?[{name:'lookup',args:{}},{name:'lookup',args:{}}]:[{name:'lookup',args:{}}],stripToolCalls:stream.stripToolXmlBlocks,isVoiceCallable:()=>true,executeTool:async()=>{tools++;if(phase==='tool'&&tools===1)cancel();return {ok:true}}},full:'',toolsEnabled:true,baseMessages:[],liveOwner:null,myTurn:1,ttsStore:{},snapshot:{},char:{name:'Test'},signal:abort.signal,enabledMap:{},voiceToolResultText:()=>'',sendViaActiveProvider:async()=>{providers++;if(phase==='provider'&&providers===1)cancel();return{text:xml}}};
+  const run=new Function(...Object.keys(bindings),js+'\nreturn run')(...Object.values(bindings));
+  await run.call(ctx,xml);
+  assert.equal(tools,1,phase+' tool dispatch after cancellation');
+  assert.equal(providers,phase==='tool'?0:1,phase+' provider request after cancellation');
+ }
+});
